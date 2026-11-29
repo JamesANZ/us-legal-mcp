@@ -156,7 +156,8 @@ export const API_ENDPOINTS = {
   REGULATIONS_GOV: "https://api.regulations.gov/v4",
   GPO: "https://api.govinfo.gov",
   GOVINFO: "https://api.govinfo.gov",
-  COURT_LISTENER: "https://www.courtlistener.com/api/rest/v3",
+  COURT_LISTENER: "https://www.courtlistener.com/api/rest/v4",
+  COURT_LISTENER_SITE: "https://www.courtlistener.com",
   OCC_API: "https://api.occ.gov",
   OCC_RSS: "https://www.occ.gov/rss",
   SEC_PRESS_RSS:
@@ -1270,7 +1271,6 @@ export class CourtListenerAPI {
         q: query,
         type: "o", // 'o' for opinions
         page_size: limit.toString(),
-        ordering: "-date_filed",
         ...(court && { court: court }),
       });
 
@@ -1287,15 +1287,16 @@ export class CourtListenerAPI {
       );
 
       return (
-        response.data.results?.map((opinion: any) => {
+        response.data.results?.slice(0, limit).map((opinion: any) => {
+          const sitePath = opinion.absoluteUrl || opinion.absolute_url;
           const absoluteUrl =
-            opinion.absoluteUrl ||
-            opinion.absolute_url ||
+            (sitePath &&
+              new URL(sitePath, API_ENDPOINTS.COURT_LISTENER_SITE).href) ||
             (opinion.id
               ? `https://www.courtlistener.com/opinion/${opinion.id}/`
               : undefined);
           return {
-            id: opinion.id,
+            id: opinion.id ?? opinion.opinions?.[0]?.id,
             case_name: opinion.caseName || opinion.case_name,
             case_name_full: opinion.caseNameFull || opinion.case_name_full,
             date_filed: opinion.dateFiled || opinion.date_filed,
@@ -1306,10 +1307,15 @@ export class CourtListenerAPI {
             citation: opinion.citation,
             citation_count: opinion.citationCount || opinion.citation_count,
             precedential_status:
-              opinion.precedentialStatus || opinion.precedential_status,
+              opinion.precedentialStatus ||
+              opinion.precedential_status ||
+              opinion.status,
             url: absoluteUrl,
             absolute_url: absoluteUrl,
-            download_url: opinion.downloadUrl || opinion.download_url,
+            download_url:
+              opinion.downloadUrl ||
+              opinion.download_url ||
+              opinion.opinions?.[0]?.download_url,
             plain_text: opinion.plainText || opinion.plain_text,
             html: opinion.html,
             html_lawbox: opinion.htmlLawbox || opinion.html_lawbox,
@@ -1342,7 +1348,7 @@ export class CourtListenerAPI {
       const params = new URLSearchParams({
         type: "o", // 'o' for opinions
         page_size: limit.toString(),
-        ordering: "-date_filed",
+        order_by: "dateFiled desc",
         ...(court && { court: court }),
       });
 
@@ -1359,15 +1365,16 @@ export class CourtListenerAPI {
       );
 
       return (
-        response.data.results?.map((opinion: any) => {
+        response.data.results?.slice(0, limit).map((opinion: any) => {
+          const sitePath = opinion.absoluteUrl || opinion.absolute_url;
           const absoluteUrl =
-            opinion.absoluteUrl ||
-            opinion.absolute_url ||
+            (sitePath &&
+              new URL(sitePath, API_ENDPOINTS.COURT_LISTENER_SITE).href) ||
             (opinion.id
               ? `https://www.courtlistener.com/opinion/${opinion.id}/`
               : undefined);
           return {
-            id: opinion.id,
+            id: opinion.id ?? opinion.opinions?.[0]?.id,
             case_name: opinion.caseName || opinion.case_name,
             case_name_full: opinion.caseNameFull || opinion.case_name_full,
             date_filed: opinion.dateFiled || opinion.date_filed,
@@ -1378,10 +1385,15 @@ export class CourtListenerAPI {
             citation: opinion.citation,
             citation_count: opinion.citationCount || opinion.citation_count,
             precedential_status:
-              opinion.precedentialStatus || opinion.precedential_status,
+              opinion.precedentialStatus ||
+              opinion.precedential_status ||
+              opinion.status,
             url: absoluteUrl,
             absolute_url: absoluteUrl,
-            download_url: opinion.downloadUrl || opinion.download_url,
+            download_url:
+              opinion.downloadUrl ||
+              opinion.download_url ||
+              opinion.opinions?.[0]?.download_url,
             plain_text: opinion.plainText || opinion.plain_text,
             html: opinion.html,
             html_lawbox: opinion.htmlLawbox || opinion.html_lawbox,
@@ -1414,7 +1426,7 @@ export class CourtListenerAPI {
       }
 
       const response = await axios.get(
-        `${API_ENDPOINTS.COURT_LISTENER}/search/${opinionId}/`,
+        `${API_ENDPOINTS.COURT_LISTENER}/opinions/${opinionId}/`,
         { headers },
       );
 
@@ -1434,8 +1446,12 @@ export class CourtListenerAPI {
         url: opinion.absoluteUrl,
         absolute_url: opinion.absoluteUrl,
         download_url: opinion.downloadUrl,
-        plain_text: opinion.plainText,
-        html: opinion.html,
+        plain_text: opinion.plain_text || opinion.plainText,
+        html:
+          opinion.html ||
+          opinion.html_with_citations ||
+          opinion.html_lawbox ||
+          opinion.html_columbia,
         html_lawbox: opinion.htmlLawbox,
         html_columbia: opinion.htmlColumbia,
         html_anon_2020: opinion.htmlAnon2020,
