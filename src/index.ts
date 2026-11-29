@@ -11,6 +11,7 @@ import {
   formatCuratedAct,
   GENIUS_ACT,
   CLARITY_ACT,
+  CURRENT_CONGRESS,
   TRACKED_DIGITAL_ASSET_BILLS,
   queryMatchesDigitalAssets,
   matchingCuratedActs,
@@ -399,7 +400,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               content: [
                 {
                   type: "text",
-                  text: `**Recent Bills in Congress ${congress || 118}**\n\nNo recent bills found.\n\n**Troubleshooting:**\n- Verify Congress.gov API key is set (CONGRESS_API_KEY)\n- Try a different Congress number (e.g., 119 for current)\n- API may be temporarily unavailable`,
+                  text: `**Recent Bills in Congress ${congress || CURRENT_CONGRESS}**\n\nNo recent bills found.\n\n**Troubleshooting:**\n- Verify Congress.gov API key is set (CONGRESS_API_KEY)\n- Try a different Congress number (e.g., 119 for current)\n- API may be temporarily unavailable`,
                 },
               ],
             };
@@ -410,7 +411,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               {
                 type: "text",
                 text:
-                  `**Recent Bills in Congress ${congress || 118}**\n\nFound ${bills.length} result(s)\n\n` +
+                  `**Recent Bills in Congress ${congress || CURRENT_CONGRESS}**\n\nFound ${bills.length} result(s)\n\n` +
                   bills
                     .map(
                       (bill, index) =>
@@ -1296,7 +1297,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
             },
             congress: {
               type: "number",
-              description: "Congress number (e.g., 118 for current Congress)",
+              description: `Congress number (e.g., ${CURRENT_CONGRESS} for current Congress)`,
               minimum: 100,
               maximum: 120,
             },
@@ -1364,7 +1365,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
           properties: {
             congress: {
               type: "number",
-              description: "Congress number (e.g., 118 for current Congress)",
+              description: `Congress number (e.g., ${CURRENT_CONGRESS} for current Congress)`,
               minimum: 100,
               maximum: 120,
             },
@@ -1453,7 +1454,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
           properties: {
             congress: {
               type: "number",
-              description: "Congress number (e.g., 118 for current Congress)",
+              description: `Congress number (e.g., ${CURRENT_CONGRESS} for current Congress)`,
               minimum: 100,
               maximum: 120,
             },

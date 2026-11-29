@@ -5,6 +5,7 @@ import axios from "axios";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fetchFeed, filterAndRank, FeedItem } from "./rss.js";
+import { CURRENT_CONGRESS } from "./data/crypto-legislation.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -484,7 +485,7 @@ export class CongressAPI {
       // sort (URLSearchParams would encode it as %2B, which this API drops).
       const normalizedCongress = normalizeCongress(congress);
       const effectiveCongress =
-        normalizedCongress ?? (strict ? 119 : undefined);
+        normalizedCongress ?? (strict ? CURRENT_CONGRESS : undefined);
       const queryText = typeof query === "string" ? query.trim() : "";
       const govQuery = queryText
         ? buildGovInfoBillQuery(queryText, effectiveCongress)
@@ -651,7 +652,7 @@ export class CongressAPI {
     limit: number = 20,
   ): Promise<CongressBill[]> {
     try {
-      const congressNum = normalizeCongress(congress);
+      const congressNum = normalizeCongress(congress) ?? CURRENT_CONGRESS;
       const params = new URLSearchParams({
         limit: limit.toString(),
         format: "json",
