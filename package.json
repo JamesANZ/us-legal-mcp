@@ -7,7 +7,7 @@
   "scripts": {
     "build": "tsc",
     "start": "node dist/index.js",
-    "test": "tsx src/jev.test.ts",
+    "test": "tsx src/jev.test.ts && tsx src/vaquill.test.ts",
     "postinstall": "node scripts/postinstall.js",
     "generate-cursor-link": "node scripts/generate-cursor-install-link.js"
   },

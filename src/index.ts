@@ -31,6 +31,11 @@ import {
   type JevFilterResult,
   type JevMatch,
 } from "./jev.js";
+import {
+  handleVaquillTool,
+  isVaquillEnabled,
+  vaquillToolDefinitions,
+} from "./vaquill.js";
 
 // Initialize US Legal API
 const apiKeys = {
@@ -57,6 +62,14 @@ console.error(
     isJevEnabled()
       ? "✅ Enabled — search tools return high-confidence matches only"
       : "⚪ Optional — set TYPESAFE_API_KEY (or JEV_API_KEY) to filter poor matches"
+  }`,
+);
+
+console.error(
+  `   Vaquill AI: ${
+    isVaquillEnabled()
+      ? "✅ Enabled: vaquill_* statute and case law tools listed"
+      : "⚪ Optional: set VAQUILL_API_KEY for US statutes, regulations and case law"
   }`,
 );
 
@@ -188,6 +201,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   const { name, arguments: args } = request.params;
 
   try {
+    const vaquillText = await handleVaquillTool(name, args ?? {});
+    if (vaquillText !== null) {
+      return { content: [{ type: "text", text: vaquillText }] };
+    }
+
     switch (name) {
       case "search_congress_bills": {
         const { query, congress, limit } = args as {
@@ -1282,6 +1300,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 server.setRequestHandler(ListToolsRequestSchema, async () => {
   return {
     tools: [
+      ...vaquillToolDefinitions(),
       {
         name: "search_congress_bills",
         description:
