@@ -487,7 +487,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           // Fetch full text for top 3-5 results that don't have text
           const topOpinionsToFetch = opinions
             .slice(0, Math.min(5, opinions.length))
-            .filter((op) => !op.plain_text && !op.html);
+            .filter((op) => !op.plain_text && !op.html && !op.snippet);
 
           // Fetch full opinions in parallel
           const fetchedOpinions = await Promise.all(
@@ -535,6 +535,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               if (opinion.html.replace(/<[^>]*>/g, "").length > 1500) {
                 excerpt += "...";
               }
+            } else if (opinion.snippet) {
+              excerpt = opinion.snippet.trim() + "...";
             }
 
             const jevScore = jev.matches[index]?.relevance ?? 1;
@@ -606,7 +608,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           // Fetch full text for top results that don't have text
           const topOpinionsToFetch = opinions
             .slice(0, Math.min(5, opinions.length))
-            .filter((op) => !op.plain_text && !op.html);
+            .filter((op) => !op.plain_text && !op.html && !op.snippet);
 
           const fetchedOpinions = await Promise.all(
             topOpinionsToFetch.map((op) =>
@@ -649,6 +651,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               if (opinion.html.replace(/<[^>]*>/g, "").length > 1500) {
                 excerpt += "...";
               }
+            } else if (opinion.snippet) {
+              excerpt = opinion.snippet.trim() + "...";
             }
 
             let result = `${index + 1}. **${opinion.case_name}${opinion.case_name_full ? ` (${opinion.case_name_full})` : ""}**\n`;
