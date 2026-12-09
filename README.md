@@ -43,6 +43,16 @@ cd legal-mcp && npm install && npm run build
 - **`search-federal-register`** – Search regulations and executive orders
 - **`get-recent-regulations`** – Get recently published documents
 
+### 📖 United States Code and Code of Federal Regulations
+
+Codified-law lookups use [Pandex](https://docs.pandex.io/sources/us-legislation/), which reads the Office of the Law Revision Counsel and the eCFR. These five tools require `PANDEX_API_KEY`. A free key from [pandex.io/key](https://pandex.io/key) allows 50 requests per day. Only the current USC release point and the current eCFR are available; earlier versions are not held.
+
+- **`search_us_code`** – Search the current United States Code
+- **`get_us_code_section`** – Read a USC section by title and section (for example 42 U.S.C. § 1983)
+- **`search_cfr`** – Search the current eCFR
+- **`get_cfr_text`** – Read a CFR part, or one section of that part
+- **`get_us_code_citations`** – What cites a USC section, leading citations first
+
 ### ⚖️ CourtListener
 
 - **`search-court-opinions`** – Search court opinions (federal and state)
@@ -116,7 +126,8 @@ Add to `claude_desktop_config.json`:
         "CONGRESS_API_KEY": "",
         "COURT_LISTENER_API_KEY": "",
         "GOVINFO_API_KEY": "",
-        "TYPESAFE_API_KEY": ""
+        "TYPESAFE_API_KEY": "",
+        "PANDEX_API_KEY": ""
       }
     }
   }
@@ -201,6 +212,7 @@ Find court decisions:
 | **Federal Reserve**  | Federal Reserve Board press releases                                  | https://www.federalreserve.gov/feeds/press_all.xml | No                          |
 | **Treasury**         | US Treasury press releases (HTML listing)                             | https://home.treasury.gov/news/press-releases      | No                          |
 | **FinCEN**           | Financial Crimes Enforcement Network press releases (HTML listing)    | https://www.fincen.gov/news/press-releases         | No                          |
+| **Pandex**           | Current United States Code (OLRC) and current eCFR                    | https://api.pandex.io                              | Yes (`PANDEX_API_KEY`)      |
 
 ## API Keys (Optional)
 
@@ -235,6 +247,16 @@ Used to check whether each search hit actually matches the user's request. **The
    - `TYPESAFE_BASE_URL` – default `https://api.typesafe.ai`
 
 When the filter is on, search results include a Jev score (e.g. `Jev 0.94`) and a short note of how many poor matches were dropped. If Jev is unreachable, the server falls back to keyword scoring so tools still return data.
+
+### Pandex API Key (United States Code and CFR)
+
+Required for `search_us_code`, `get_us_code_section`, `search_cfr`, `get_cfr_text`, and `get_us_code_citations`. The rest of the server runs without it. If the key is missing, those tools return an error asking you to set `PANDEX_API_KEY` instead of crashing.
+
+1. Get a free key at [https://pandex.io/key](https://pandex.io/key) (50 requests per day, 10 per minute)
+2. Set `PANDEX_API_KEY` in the MCP server env
+3. Coverage and id scheme: [US Code, eCFR and Federal Register](https://docs.pandex.io/sources/us-legislation/)
+
+The USC tools read the current Office of the Law Revision Counsel release point. The CFR tools read the current eCFR. Pandex does not hold earlier release points or historical eCFR text.
 
 ## Use Cases
 
