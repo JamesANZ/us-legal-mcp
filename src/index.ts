@@ -32,6 +32,13 @@ import {
   type JevFilterResult,
   type JevMatch,
 } from "./jev.js";
+import {
+  getCfrText,
+  getUsCodeCitations,
+  getUsCodeSection,
+  searchCfr,
+  searchUsCode,
+} from "./pandex.js";
 
 // Initialize US Legal API
 const apiKeys = {
@@ -52,6 +59,9 @@ console.error(
 );
 console.error(
   `   GovInfo: ${apiKeys.govInfo ? "✅ Set" : "⚠️  Using DEMO_KEY (rate-limited)"}`,
+);
+console.error(
+  `   Pandex: ${process.env.PANDEX_API_KEY ? "✅ Set" : "❌ Missing"}`,
 );
 console.error(
   `   Jev (TypeSafe): ${
@@ -154,7 +164,11 @@ function jevEmptyMessage<T>(
   filtered: JevFilterResult<T>,
   fallback: string,
 ): string | null {
-  if (filtered.applied && filtered.matches.length === 0 && filtered.considered > 0) {
+  if (
+    filtered.applied &&
+    filtered.matches.length === 0 &&
+    filtered.considered > 0
+  ) {
     return noHighConfidenceText(query, filtered.considered);
   }
   if (filtered.matches.length === 0) {
@@ -1155,27 +1169,14 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           filterHighConfidenceMatches(query, mergedBills, (sb) =>
             billToJevText(sb.bill),
           ),
-          filterHighConfidenceMatches(
-            query,
-            fedRegResults,
-            documentToJevText,
-          ),
-          filterHighConfidenceMatches(
-            query,
-            regulatorItems,
-            newsToJevText,
-          ),
+          filterHighConfidenceMatches(query, fedRegResults, documentToJevText),
+          filterHighConfidenceMatches(query, regulatorItems, newsToJevText),
         ]);
         curatedMatches = itemsFromJev(curatedJev);
         const filteredBills = itemsFromJev(billsJev);
         fedRegResults = itemsFromJev(fedJev);
         regulatorItems = itemsFromJev(newsJev);
-        const jevNote = mergeJevNotes([
-          curatedJev,
-          billsJev,
-          fedJev,
-          newsJev,
-        ]);
+        const jevNote = mergeJevNotes([curatedJev, billsJev, fedJev, newsJev]);
 
         const sections: string[] = [];
         sections.push(
@@ -1259,6 +1260,56 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         }
         if (jevNote) sections.push(jevNote);
         return { content: [{ type: "text", text: sections.join("\n\n") }] };
+      }
+
+      case "search_us_code": {
+        const text = await searchUsCode(
+          (args as { query?: unknown } | undefined)?.query,
+          (args as { limit?: unknown } | undefined)?.limit,
+        );
+        return { content: [{ type: "text", text }] };
+      }
+
+      case "get_us_code_section": {
+        const text = await getUsCodeSection(
+          (args || {}) as {
+            title?: unknown;
+            section?: unknown;
+            at?: unknown;
+          },
+        );
+        return { content: [{ type: "text", text }] };
+      }
+
+      case "search_cfr": {
+        const text = await searchCfr(
+          (args as { query?: unknown } | undefined)?.query,
+          (args as { limit?: unknown } | undefined)?.limit,
+        );
+        return { content: [{ type: "text", text }] };
+      }
+
+      case "get_cfr_text": {
+        const text = await getCfrText(
+          (args || {}) as {
+            title?: unknown;
+            part?: unknown;
+            section?: unknown;
+            at?: unknown;
+          },
+        );
+        return { content: [{ type: "text", text }] };
+      }
+
+      case "get_us_code_citations": {
+        const text = await getUsCodeCitations(
+          (args || {}) as {
+            title?: unknown;
+            section?: unknown;
+            limit?: unknown;
+          },
+        );
+        return { content: [{ type: "text", text }] };
       }
 
       default:
@@ -1662,6 +1713,134 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
             },
           },
           required: ["query"],
+        },
+      },
+      {
+        name: "search_us_code",
+        description:
+          "Search the current United States Code (Office of the Law Revision Counsel release point) via Pandex. Requires PANDEX_API_KEY. Returns title, citation, a short excerpt, document id, element id, and the official source link when Pandex provides one.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            query: {
+              type: "string",
+              description:
+                "Words or a citation, for example 'civil action for deprivation of rights' or '42 U.S.C. 1983'.",
+            },
+            limit: {
+              type: "number",
+              description: "Number of passages to return (default 5, max 10).",
+              minimum: 1,
+              maximum: 10,
+              default: 5,
+            },
+          },
+          required: ["query"],
+        },
+      },
+      {
+        name: "get_us_code_section",
+        description:
+          "Read one section of the current United States Code via Pandex (for example title 42, section 1983). Requires PANDEX_API_KEY. Only the current OLRC release point is available; pass `at` and the tool explains that earlier release points are not held. Long text is truncated to about 12000 characters.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            title: {
+              type: "number",
+              description: "USC title number, for example 42.",
+              minimum: 1,
+            },
+            section: {
+              type: "string",
+              description: 'Section identifier, for example "1983" or "1983a".',
+            },
+            at: {
+              type: "string",
+              description:
+                "Not supported. Earlier USC release points are not held. If set, the tool returns that explanation and does not pretend to fetch a historical version.",
+            },
+          },
+          required: ["title", "section"],
+        },
+      },
+      {
+        name: "search_cfr",
+        description:
+          "Search the current Code of Federal Regulations (eCFR) via Pandex. Requires PANDEX_API_KEY. Scoped to the eCFR, not the rest of the US corpus.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            query: {
+              type: "string",
+              description:
+                "Words or a citation, for example 'greenhouse gas reporting' or '40 CFR Part 98'.",
+            },
+            limit: {
+              type: "number",
+              description: "Number of passages to return (default 5, max 10).",
+              minimum: 1,
+              maximum: 10,
+              default: 5,
+            },
+          },
+          required: ["query"],
+        },
+      },
+      {
+        name: "get_cfr_text",
+        description:
+          "Read the current eCFR text of a CFR part, or one section of that part, via Pandex. Requires PANDEX_API_KEY. Historical eCFR text is not available. Long text is truncated to about 12000 characters.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            title: {
+              type: "number",
+              description: "CFR title number, for example 40.",
+              minimum: 1,
+            },
+            part: {
+              type: ["number", "string"],
+              description: 'CFR part number, for example 98 or "1026".',
+            },
+            section: {
+              type: "string",
+              description:
+                'Optional section within the part, for example "1026.1". Omit to read the part.',
+            },
+            at: {
+              type: "string",
+              description:
+                "Not supported. If set, the tool explains that only the current eCFR text is available.",
+            },
+          },
+          required: ["title", "part"],
+        },
+      },
+      {
+        name: "get_us_code_citations",
+        description:
+          "List what cites a United States Code section, leading citations first, via Pandex. Requires PANDEX_API_KEY. Returns only citations Pandex actually provides.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            title: {
+              type: "number",
+              description: "USC title number, for example 42.",
+              minimum: 1,
+            },
+            section: {
+              type: "string",
+              description: 'Section identifier, for example "1983".',
+            },
+            limit: {
+              type: "number",
+              description: "Maximum citations to return (default 10, max 20).",
+              minimum: 1,
+              maximum: 20,
+              default: 10,
+            },
+          },
+          required: ["title", "section"],
         },
       },
     ],
