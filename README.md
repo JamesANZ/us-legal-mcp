@@ -48,6 +48,15 @@ cd legal-mcp && npm install && npm run build
 - **`search-court-opinions`** – Search court opinions (federal and state)
 - **`get-recent-court-opinions`** – Get recent court decisions
 
+### 🏛️ Vaquill AI (optional)
+
+Set `VAQUILL_API_KEY` to add US statutes, regulations and case law from [Vaquill AI](https://www.vaquill.ai). Without the key these tools are not listed.
+
+- **`vaquill_search_statutes`** – Search US statutes and regulations
+- **`vaquill_get_statute_section`** – Get section text by Act ID
+- **`vaquill_search_cases`** – Search US court opinions
+- **`vaquill_get_opinion`** – Get opinion text by Opinion ID
+
 ### 🎯 Jev Relevance Filter (optional)
 
 When `TYPESAFE_API_KEY` (or `JEV_API_KEY`) is set in the MCP server env, query-based search tools send each hit to [Jev](https://docs.typesafe.ai) (TypeSafe System One) and **only return high-confidence matches**. Poor or low-confidence results are dropped. Without a key the server keeps its existing keyword scoring.
@@ -222,6 +231,12 @@ Find court decisions:
 
 1. Visit [https://api.data.gov/signup/](https://api.data.gov/signup/) to request a free key
 2. Set `GOVINFO_API_KEY` environment variable. Without it the server falls back to `DEMO_KEY` (rate-limited).
+
+### Vaquill AI API Key (optional)
+
+1. Get an API key at [https://www.vaquill.ai](https://www.vaquill.ai)
+2. Set `VAQUILL_API_KEY` in the MCP server env. Nothing is requested from Vaquill AI unless this is set.
+3. Optional: `VAQUILL_BASE_URL` – default `https://api.vaquill.ai`
 
 ### Jev / TypeSafe API Key (optional)
 
