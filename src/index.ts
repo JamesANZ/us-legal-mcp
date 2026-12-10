@@ -1276,6 +1276,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             title?: unknown;
             section?: unknown;
             at?: unknown;
+            from?: unknown;
           },
         );
         return { content: [{ type: "text", text }] };
@@ -1296,6 +1297,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             part?: unknown;
             section?: unknown;
             at?: unknown;
+            from?: unknown;
           },
         );
         return { content: [{ type: "text", text }] };
@@ -1718,7 +1720,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       {
         name: "search_us_code",
         description:
-          "Search the current United States Code (Office of the Law Revision Counsel release point) via Pandex. Requires PANDEX_API_KEY. Returns title, citation, a short excerpt, document id, element id, and the official source link when Pandex provides one.",
+          "Search the current United States Code (Office of the Law Revision Counsel release point) via Pandex. Requires PANDEX_API_KEY. Fetches up to 10 hits, then re-ranks them so title and path matches outrank excerpt-only hits and amendment or editorial notes (unless the query asks about amendments or notes). Returns title, citation, a short excerpt, document id, element id, and the official source link when Pandex provides one.",
         inputSchema: {
           type: "object",
           properties: {
@@ -1741,7 +1743,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       {
         name: "get_us_code_section",
         description:
-          "Read one section of the current United States Code via Pandex (for example title 42, section 1983). Requires PANDEX_API_KEY. Only the current OLRC release point is available; pass `at` and the tool explains that earlier release points are not held. Long text is truncated to about 12000 characters.",
+          "Read one section of the current United States Code via Pandex (for example title 42, section 1983). Requires PANDEX_API_KEY. Only the current OLRC release point is available; pass `at` and the tool explains that earlier release points are not held. The read follows Pandex pagination until the section ends, about 40000 characters, or 6 pages. When text is cut off, the next element cursor is printed; pass it back as `from` to continue. If the section links a published Federal Register amendment, that amendment's text is appended and labeled as not in force until its effective date.",
         inputSchema: {
           type: "object",
           properties: {
@@ -1759,6 +1761,11 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
               description:
                 "Not supported. Earlier USC release points are not held. If set, the tool returns that explanation and does not pretend to fetch a historical version.",
             },
+            from: {
+              type: "string",
+              description:
+                "Continuation cursor from a previous read that was cut off (a Pandex element id: letters, numbers, underscores, dots, colons, or hyphens).",
+            },
           },
           required: ["title", "section"],
         },
@@ -1766,7 +1773,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       {
         name: "search_cfr",
         description:
-          "Search the current Code of Federal Regulations (eCFR) via Pandex. Requires PANDEX_API_KEY. Scoped to the eCFR, not the rest of the US corpus.",
+          "Search the current Code of Federal Regulations (eCFR) via Pandex. Requires PANDEX_API_KEY. Scoped to the eCFR, not the rest of the US corpus. Fetches up to 10 hits, then re-ranks them so title and path matches outrank excerpt-only hits and amendment or editorial notes (unless the query asks about amendments or notes).",
         inputSchema: {
           type: "object",
           properties: {
@@ -1789,7 +1796,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       {
         name: "get_cfr_text",
         description:
-          "Read the current eCFR text of a CFR part, or one section of that part, via Pandex. Requires PANDEX_API_KEY. Historical eCFR text is not available. Long text is truncated to about 12000 characters.",
+          "Read the current eCFR text of a CFR part, or one section of that part, via Pandex. Requires PANDEX_API_KEY. Historical eCFR text is not available. A section follows pagination until it ends, about 40000 characters, or 6 pages. A whole part stays shorter (about 12000 characters or 4 pages). When text is cut off, pass the printed cursor as `from` to continue. If the eCFR text links a published Federal Register amendment, that amendment's text is appended after the in-force text and labeled as not in force until its effective date.",
         inputSchema: {
           type: "object",
           properties: {
@@ -1812,6 +1819,11 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
               description:
                 "Not supported. If set, the tool explains that only the current eCFR text is available.",
             },
+            from: {
+              type: "string",
+              description:
+                "Continuation cursor from a previous read that was cut off (a Pandex element id: letters, numbers, underscores, dots, colons, or hyphens).",
+            },
           },
           required: ["title", "part"],
         },
@@ -1819,7 +1831,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       {
         name: "get_us_code_citations",
         description:
-          "List what cites a United States Code section, leading citations first, via Pandex. Requires PANDEX_API_KEY. Returns only citations Pandex actually provides.",
+          "List what cites a United States Code section, leading citations first, via Pandex. Requires PANDEX_API_KEY. Follows the citations offset cursor until the requested limit is filled or the results end (at most 3 requests). Returns only citations Pandex actually provides, and says when the rows shown are fewer than the total.",
         inputSchema: {
           type: "object",
           properties: {

@@ -47,6 +47,8 @@ cd legal-mcp && npm install && npm run build
 
 Codified-law lookups use [Pandex](https://docs.pandex.io/sources/us-legislation/), which reads the Office of the Law Revision Counsel and the eCFR. These five tools require `PANDEX_API_KEY`. A free key from [pandex.io/key](https://pandex.io/key) allows 50 requests per day. Only the current USC release point and the current eCFR are available; earlier versions are not held.
 
+`search_us_code` and `search_cfr` re-rank Pandex hits so words in the title or path outrank words that appear only in the excerpt, and amendment or editorial notes sink unless the query asks about them. `get_us_code_section` and a CFR section read follow Pandex pages up to about 40,000 characters; a whole CFR part stays shorter. A cut-off read prints a `from` cursor the next call can pass back. When the codified text itself links a published Federal Register amendment (`Link to an amendment published at N FR P`), that amendment's text is appended after the in-force text and labeled as not in force until its effective date.
+
 - **`search_us_code`** – Search the current United States Code
 - **`get_us_code_section`** – Read a USC section by title and section (for example 42 U.S.C. § 1983)
 - **`search_cfr`** – Search the current eCFR

@@ -56,7 +56,10 @@ child.stdout.on("data", (chunk) => {
     if (newline < 0) {
       break;
     }
-    const line = buffer.subarray(0, newline).toString("utf8").replace(/\r$/, "");
+    const line = buffer
+      .subarray(0, newline)
+      .toString("utf8")
+      .replace(/\r$/, "");
     buffer = buffer.subarray(newline + 1);
     if (!line.trim()) {
       continue;
@@ -68,7 +71,11 @@ child.stdout.on("data", (chunk) => {
       console.error(`ignored non-json stdout: ${line.slice(0, 160)}`);
       continue;
     }
-    if (message.id === undefined || message.id === null || !pending.has(message.id)) {
+    if (
+      message.id === undefined ||
+      message.id === null ||
+      !pending.has(message.id)
+    ) {
       continue;
     }
     const done = pending.get(message.id);
@@ -223,7 +230,11 @@ const server = createServer(async (req, res) => {
   }
 
   try {
-    const response = await rpc(incoming.method, incoming.params, requestTimeoutMs);
+    const response = await rpc(
+      incoming.method,
+      incoming.params,
+      requestTimeoutMs,
+    );
     response.id = incoming.id;
     sendJson(res, 200, response);
   } catch (error) {

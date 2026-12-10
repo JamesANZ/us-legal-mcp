@@ -91,9 +91,7 @@ export function billToJevText(bill: {
   subjects?: Array<string | { name?: string }>;
 }): string {
   const summary =
-    typeof bill.summary === "string"
-      ? bill.summary
-      : bill.summary?.text || "";
+    typeof bill.summary === "string" ? bill.summary : bill.summary?.text || "";
   const subjects = (bill.subjects || [])
     .map((s) => (typeof s === "string" ? s : s?.name || ""))
     .filter(Boolean)
@@ -196,10 +194,7 @@ export function curatedActToJevText(act: {
   );
 }
 
-export function formatJevBadge(
-  applied: boolean,
-  relevance: number,
-): string {
+export function formatJevBadge(applied: boolean, relevance: number): string {
   if (!applied) return "";
   return ` (Jev ${relevance.toFixed(2)})`;
 }
@@ -399,8 +394,6 @@ export function mergeJevNotes(
     applied: true,
     dropped,
     minRelevance: applied[0].minRelevance,
-    model: model
-      ? `${model}; reviewed ${considered} candidate(s)`
-      : undefined,
+    model: model ? `${model}; reviewed ${considered} candidate(s)` : undefined,
   });
 }

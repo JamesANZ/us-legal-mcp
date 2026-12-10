@@ -213,6 +213,90 @@ export interface FederalRegisterDocument {
   }>;
 }
 
+/** One Federal Register document located by volume and page. */
+export interface FederalRegisterPageDocument {
+  documentNumber: string;
+  title: string;
+  documentType: string;
+  publicationDate: string;
+  effectiveOn: string | null;
+  citation: string | null;
+  volume: number;
+  startPage: number;
+  endPage: number;
+  htmlUrl: string;
+  rawTextUrl?: string;
+  bodyHtmlUrl?: string;
+  cfrReferences: Array<{ title?: number; part?: string }>;
+}
+
+/**
+ * Pick the document that contains `page` in `volume`.
+ * When several documents share that page, prefer one that amends the CFR
+ * title and part being read, then a document whose own citation starts on
+ * that page, then the document that starts latest at or before the page.
+ */
+export function selectFederalRegisterPageDocument(
+  documents: FederalRegisterPageDocument[],
+  volume: number,
+  page: number,
+  cfr?: { title?: number; part?: string },
+): FederalRegisterPageDocument | null {
+  const contains = documents.filter(
+    (doc) =>
+      doc.volume === volume &&
+      Number.isFinite(doc.startPage) &&
+      Number.isFinite(doc.endPage) &&
+      doc.startPage <= page &&
+      page <= doc.endPage,
+  );
+  if (contains.length === 0) return null;
+
+  let pool = contains;
+  if (cfr?.title) {
+    const part = cfr.part?.trim();
+    const matchesPart = part
+      ? contains.filter((doc) =>
+          doc.cfrReferences.some(
+            (ref) => ref.title === cfr.title && String(ref.part ?? "") === part,
+          ),
+        )
+      : [];
+    if (matchesPart.length > 0) {
+      pool = matchesPart;
+    } else {
+      const matchesTitle = contains.filter((doc) =>
+        doc.cfrReferences.some((ref) => ref.title === cfr.title),
+      );
+      if (matchesTitle.length > 0) pool = matchesTitle;
+    }
+  }
+
+  const exact = pool.filter((doc) => doc.startPage === page);
+  if (exact.length > 0) return exact[0];
+  return pool.slice().sort((a, b) => b.startPage - a.startPage)[0];
+}
+
+export function stripFederalRegisterMarkup(input: string): string {
+  return input
+    .replace(/<script[\s\S]*?<\/script>/gi, "")
+    .replace(/<style[\s\S]*?<\/style>/gi, "")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/p>/gi, "\n\n")
+    .replace(/<\/(div|h\d|tr|li|pre|title)>/gi, "\n")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/\r/g, "")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
 export interface USCodeSection {
   title: number;
   section: string;
@@ -1170,6 +1254,171 @@ export class FederalRegisterAPI {
       return null;
     }
   }
+
+  /**
+   * Find the Federal Register document that contains this volume and page.
+   * `conditions[volume]` and `conditions[start_page]` are rejected by the API
+   * (HTTP 500). The documented filters are `conditions[publication_date][gte]`
+   * and `conditions[publication_date][lte]` on documents.json; this loads that
+   * issue and selects the document whose page range contains the citation.
+   */
+  async findDocumentByVolumeAndPage(
+    volume: number,
+    page: number,
+    options?: {
+      publicationDate?: string | null;
+      cfrTitle?: number;
+      cfrPart?: string;
+    },
+  ): Promise<{ document: FederalRegisterPageDocument } | { error: string }> {
+    const publicationDate = options?.publicationDate?.trim();
+    if (!publicationDate) {
+      return { error: "not found" };
+    }
+    try {
+      const documents = await this.listIssueDocuments(publicationDate);
+      const chosen = selectFederalRegisterPageDocument(
+        documents,
+        volume,
+        page,
+        options?.cfrTitle
+          ? { title: options.cfrTitle, part: options.cfrPart }
+          : undefined,
+      );
+      if (!chosen) return { error: "not found" };
+      return { document: chosen };
+    } catch (error) {
+      return { error: federalRegisterError(error) };
+    }
+  }
+
+  async readDocumentBody(doc: {
+    rawTextUrl?: string;
+    bodyHtmlUrl?: string;
+  }): Promise<{ text: string } | { error: string }> {
+    const urls = [doc.rawTextUrl, doc.bodyHtmlUrl].filter(
+      (url): url is string => Boolean(url),
+    );
+    if (urls.length === 0) return { error: "not found" };
+    let lastError = "not found";
+    for (const url of urls) {
+      try {
+        const response = await axios.get<string>(url, {
+          timeout: 20000,
+          responseType: "text",
+          transformResponse: [(data) => data],
+        });
+        const text = stripFederalRegisterMarkup(String(response.data || ""));
+        if (text) return { text };
+        lastError = "not found";
+      } catch (error) {
+        lastError = federalRegisterError(error);
+      }
+    }
+    return { error: lastError };
+  }
+
+  private async listIssueDocuments(
+    publicationDate: string,
+  ): Promise<FederalRegisterPageDocument[]> {
+    const params = new URLSearchParams();
+    params.set("per_page", "100");
+    params.set("conditions[publication_date][gte]", publicationDate);
+    params.set("conditions[publication_date][lte]", publicationDate);
+    for (const field of [
+      "document_number",
+      "title",
+      "type",
+      "publication_date",
+      "effective_on",
+      "citation",
+      "volume",
+      "start_page",
+      "end_page",
+      "html_url",
+      "raw_text_url",
+      "body_html_url",
+      "cfr_references",
+    ]) {
+      params.append("fields[]", field);
+    }
+
+    let pageUrl: string | null =
+      `${API_ENDPOINTS.FEDERAL_REGISTER}/documents.json?${params}`;
+    const documents: FederalRegisterPageDocument[] = [];
+    const seen = new Set<string>();
+    for (let page = 0; page < 3 && pageUrl; page++) {
+      const current: string = pageUrl;
+      if (seen.has(current)) break;
+      seen.add(current);
+      const response: {
+        data: { results?: unknown[]; next_page_url?: unknown };
+      } = await axios.get(current, { timeout: 20000 });
+      const results = Array.isArray(response.data?.results)
+        ? response.data.results
+        : [];
+      for (const row of results) {
+        const mapped = mapFederalRegisterPageDocument(row);
+        if (mapped) documents.push(mapped);
+      }
+      const nextUrl: unknown = response.data?.next_page_url;
+      pageUrl =
+        typeof nextUrl === "string" && nextUrl !== current ? nextUrl : null;
+    }
+    return documents;
+  }
+}
+
+function mapFederalRegisterPageDocument(
+  doc: any,
+): FederalRegisterPageDocument | null {
+  const volume = Number(doc?.volume);
+  const startPage = Number(doc?.start_page);
+  const endRaw = Number(doc?.end_page ?? doc?.start_page);
+  if (!Number.isFinite(volume) || !Number.isFinite(startPage)) return null;
+  return {
+    documentNumber: String(doc.document_number || ""),
+    title: String(doc.title || ""),
+    documentType: String(doc.type || doc.document_type || ""),
+    publicationDate: String(doc.publication_date || ""),
+    effectiveOn:
+      typeof doc.effective_on === "string"
+        ? doc.effective_on
+        : typeof doc.effective_date === "string"
+          ? doc.effective_date
+          : null,
+    citation: typeof doc.citation === "string" ? doc.citation : null,
+    volume,
+    startPage,
+    endPage: Number.isFinite(endRaw) ? endRaw : startPage,
+    htmlUrl: String(doc.html_url || ""),
+    rawTextUrl:
+      typeof doc.raw_text_url === "string" ? doc.raw_text_url : undefined,
+    bodyHtmlUrl:
+      typeof doc.body_html_url === "string" ? doc.body_html_url : undefined,
+    cfrReferences: Array.isArray(doc.cfr_references)
+      ? doc.cfr_references.map((ref: any) => ({
+          title:
+            ref?.title !== undefined && ref?.title !== null
+              ? Number(ref.title)
+              : undefined,
+          part:
+            ref?.part !== undefined && ref?.part !== null
+              ? String(ref.part)
+              : undefined,
+        }))
+      : [],
+  };
+}
+
+function federalRegisterError(error: unknown): string {
+  if (axios.isAxiosError(error)) {
+    const status = error.response?.status;
+    if (status) return `HTTP ${status}`;
+    if (error.code === "ECONNABORTED") return "HTTP timeout";
+    return error.message || "not found";
+  }
+  return error instanceof Error ? error.message : "not found";
 }
 
 // US Code API Functions

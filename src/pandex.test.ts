@@ -1,17 +1,31 @@
 import assert from "node:assert/strict";
 import {
+  citationCoverageNote,
   cfrLocator,
   cfrPointInTimeMessage,
+  formatPublishedAmendments,
   getCfrText,
   getUsCodeCitations,
   getUsCodeSection,
   missingPandexKeyMessage,
+  parseAmendmentLinks,
+  parseFrPublicationDate,
   parseUsCodeCitation,
+  rankSearchHits,
+  resolvePublishedAmendments,
   searchCfr,
   searchUsCode,
   usCodeLocator,
   usCodePointInTimeMessage,
+  validateDocumentFrom,
+  type AmendmentSources,
+  type LoadedAmendment,
 } from "./pandex.js";
+import {
+  selectFederalRegisterPageDocument,
+  stripFederalRegisterMarkup,
+  type FederalRegisterPageDocument,
+} from "./us-legal-apis.js";
 
 const fromCitation = parseUsCodeCitation("42 U.S.C. § 1983");
 assert.ok(fromCitation);
@@ -90,7 +104,312 @@ assert.match(
   /current eCFR/,
 );
 
+assert.match(
+  await getCfrText({ title: 12, part: 15, from: "not a token" }),
+  /from must be a short continuation token/,
+);
+assert.match(
+  await getUsCodeSection({ title: 12, section: "5903", from: "../etc/passwd" }),
+  /from must be a short continuation token/,
+);
+assert.equal(validateDocumentFrom("art_5903"), "art_5903");
+assert.equal(validateDocumentFrom(" p_u1.next:2 "), "p_u1.next:2");
+assert.equal(validateDocumentFrom(""), undefined);
+assert.ok(
+  typeof validateDocumentFrom("has space") === "object" &&
+    "error" in (validateDocumentFrom("has space") as object),
+);
+
 if (previousKey === undefined) delete process.env.PANDEX_API_KEY;
 else process.env.PANDEX_API_KEY = previousKey;
+
+const part15Links = [
+  "Link to an amendment published at 91 FR 67175, Oct. 23, 2026.",
+  "Link to an amendment published at 91 FR 77502, Dec. 2, 2026.",
+].join("\n");
+const parsedLinks = parseAmendmentLinks(part15Links);
+assert.equal(parsedLinks.length, 2);
+assert.equal(parsedLinks[0].citation, "91 FR 67175");
+assert.equal(parsedLinks[0].published, "Oct. 23, 2026");
+assert.equal(parsedLinks[0].publishedIso, "2026-10-23");
+assert.equal(parsedLinks[1].citation, "91 FR 77502");
+assert.equal(parsedLinks[1].publishedIso, "2026-12-02");
+assert.equal(parseFrPublicationDate("Dec. 2, 2026"), "2026-12-02");
+
+const duplicated = parseAmendmentLinks(
+  `${part15Links}\n${part15Links}\nLink to an amendment published at 90 FR 1, Jan. 2, 2020.\nLink to an amendment published at 89 FR 2, March 3, 2019.`,
+);
+assert.deepEqual(
+  duplicated.map((link) => link.citation),
+  ["91 FR 67175", "91 FR 77502", "90 FR 1"],
+);
+
+const occRule: FederalRegisterPageDocument = {
+  documentNumber: "2026-21706",
+  title:
+    "Implementing the Guiding and Establishing National Innovation for U.S. Stablecoins Act for the Issuance of Stablecoins by Entities Subject to the Jurisdiction of the Office of the Comptroller of the Currency",
+  documentType: "Rule",
+  publicationDate: "2026-10-23",
+  effectiveOn: "2027-01-18",
+  citation: "91 FR 67000",
+  volume: 91,
+  startPage: 67000,
+  endPage: 67194,
+  htmlUrl:
+    "https://www.federalregister.gov/documents/2026/10/23/2026-21706/implementing-the-guiding-and-establishing-national-innovation-for-us-stablecoins-act-for-the",
+  cfrReferences: [
+    { title: 12, part: "3" },
+    { title: 12, part: "6" },
+    { title: 12, part: "8" },
+    { title: 12, part: "15" },
+    { title: 12, part: "19" },
+  ],
+};
+const fdtaRule: FederalRegisterPageDocument = {
+  documentNumber: "2026-24423",
+  title:
+    "Financial Data Transparency Act Joint Data Standards; Redesignation of Regulations",
+  documentType: "Rule",
+  publicationDate: "2026-12-02",
+  effectiveOn: "2027-01-04",
+  citation: "91 FR 77501",
+  volume: 91,
+  startPage: 77501,
+  endPage: 77502,
+  htmlUrl:
+    "https://www.federalregister.gov/documents/2026/12/02/2026-24423/financial-data-transparency-act-joint-data-standards-redesignation-of-regulations",
+  cfrReferences: [
+    { title: 12, part: "15" },
+    { title: 12, part: "49" },
+  ],
+};
+const deviceRule: FederalRegisterPageDocument = {
+  documentNumber: "2026-24395",
+  title:
+    "Medical Devices; Cardiovascular Devices; Classification of the Temporary Coil Embolization Assist Device for Peripheral Vascular Use",
+  documentType: "Rule",
+  publicationDate: "2026-12-02",
+  effectiveOn: "2026-12-02",
+  citation: "91 FR 77502",
+  volume: 91,
+  startPage: 77502,
+  endPage: 77504,
+  htmlUrl:
+    "https://www.federalregister.gov/documents/2026/12/02/2026-24395/medical-devices-cardiovascular-devices-classification-of-the-temporary-coil-embolization-assist",
+  cfrReferences: [{ title: 21, part: "870" }],
+};
+
+assert.equal(
+  selectFederalRegisterPageDocument([occRule, deviceRule], 91, 67175, {
+    title: 12,
+    part: "15",
+  })?.documentNumber,
+  "2026-21706",
+);
+assert.equal(
+  selectFederalRegisterPageDocument([deviceRule, fdtaRule], 91, 77502, {
+    title: 12,
+    part: "15",
+  })?.citation,
+  "91 FR 77501",
+);
+assert.equal(
+  selectFederalRegisterPageDocument([deviceRule, fdtaRule], 91, 77502)
+    ?.citation,
+  "91 FR 77502",
+);
+
+const loadedBlock = formatPublishedAmendments([
+  {
+    link: parsedLinks[0],
+    loaded: true,
+    title: occRule.title,
+    documentType: occRule.documentType,
+    publicationDate: occRule.publicationDate,
+    effectiveDate: occRule.effectiveOn,
+    officialUrl: occRule.htmlUrl,
+    documentCitation: occRule.citation,
+    text: "A".repeat(8001),
+  },
+  {
+    link: parsedLinks[1],
+    loaded: false,
+    reason: "HTTP 404",
+  },
+] satisfies LoadedAmendment[]);
+assert.match(loadedBlock, /Published Federal Register amendments/);
+assert.match(loadedBlock, /NOT the text in force until their effective date/);
+assert.match(loadedBlock, /91 FR 67175/);
+assert.match(loadedBlock, /91 FR 67000/);
+assert.match(loadedBlock, new RegExp(occRule.title));
+assert.match(loadedBlock, /2026-10-23/);
+assert.match(loadedBlock, /2027-01-18/);
+assert.match(loadedBlock, /Rule/);
+assert.match(
+  loadedBlock,
+  new RegExp(occRule.htmlUrl.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")),
+);
+assert.match(loadedBlock, /truncated to 8000 characters/);
+assert.match(
+  loadedBlock,
+  /Link to an amendment published at 91 FR 77502, Dec\. 2, 2026\./,
+);
+assert.match(
+  loadedBlock,
+  /The text for 91 FR 77502 was not loaded: HTTP 404\./,
+);
+assert.doesNotMatch(loadedBlock, /GENIUS Act rule/);
+
+const sources: AmendmentSources = {
+  searchPandexFederalRegister: async (citation) => {
+    if (citation === "91 FR 67175") {
+      return [
+        {
+          id: "us.federalregister:2026-21706",
+          title: "91 FR 67175",
+          text: "Published at 91 FR 67175.",
+        },
+      ];
+    }
+    return [
+      { id: "us.federalregister:other", title: "Unrelated", text: "no cite" },
+    ];
+  },
+  readPandexDocument: async (id) => {
+    assert.equal(id, "us.federalregister:2026-21706");
+    return {
+      title: occRule.title,
+      url: occRule.htmlUrl,
+      date: "2026-10-23",
+      docType: "Rule",
+      effectiveDate: "2027-01-18",
+      text: "Pandex amendment text.",
+      truncated: false,
+    };
+  },
+  findFederalRegister: async (link) => {
+    assert.equal(link.citation, "91 FR 77502");
+    return { error: "not found" };
+  },
+  readFederalRegisterText: async () => {
+    throw new Error("text should not be read when lookup fails");
+  },
+};
+const resolved = await resolvePublishedAmendments(part15Links, sources, {
+  title: 12,
+  part: "15",
+});
+assert.match(resolved, /Pandex amendment text/);
+assert.match(resolved, new RegExp(occRule.title));
+assert.match(resolved, /was not loaded: not found/);
+assert.match(resolved, /Link to an amendment published at 91 FR 77502/);
+
+assert.equal(
+  stripFederalRegisterMarkup("<p>Hello&nbsp;<b>FR</b></p>").includes("Hello"),
+  true,
+);
+assert.equal(
+  stripFederalRegisterMarkup("<p>Hello <b>FR</b></p>").includes("<b>"),
+  false,
+);
+
+const reserveQuery = "payment stablecoin issuer reserve requirements";
+const reserveHits = [
+  {
+    title: "5910. Insolvency",
+    path: "12 BANKS › 56 PAYMENT STABLECOINS › 5910 Insolvency",
+    text: "insolvency of a payment stablecoin issuer",
+    element: "art_5910",
+  },
+  {
+    title: "5909. Custody",
+    path: "12 BANKS › 56 PAYMENT STABLECOINS › 5909 Custody",
+    text: "custody of payment stablecoin issuer assets",
+    element: "art_5909",
+  },
+  {
+    title: "5903. Reserve requirements",
+    path: "12 BANKS › 56 PAYMENT STABLECOINS › 5903 Reserves",
+    text: "A permitted payment stablecoin issuer shall maintain reserves.",
+    element: "art_5903",
+  },
+  {
+    title: "Amendment Note",
+    path: "15 COMMERCE › Amendment Note",
+    text: "payment stablecoin issuer reserve requirements were amended",
+    element: "note-15",
+  },
+  {
+    title: "Editorial Note",
+    path: "7 AGRICULTURE › Editorial Note",
+    text: "see payment stablecoin issuer reserve requirements",
+    element: "note-7",
+  },
+  {
+    title: "Amendment Note",
+    path: "11 BANKRUPTCY › Amendment Note",
+    text: "payment stablecoin issuer reserve requirements",
+    element: "note-11",
+  },
+];
+const ranked = rankSearchHits(reserveQuery, reserveHits, 10);
+assert.equal(ranked.length, reserveHits.length);
+assert.equal(ranked[0].element, "art_5903");
+const rankedIds = ranked.map((hit) => hit.element);
+assert.ok(rankedIds.indexOf("art_5903") < rankedIds.indexOf("art_5910"));
+assert.ok(rankedIds.indexOf("art_5903") < rankedIds.indexOf("art_5909"));
+assert.ok(rankedIds.indexOf("art_5903") < rankedIds.indexOf("note-15"));
+assert.ok(rankedIds.indexOf("art_5903") < rankedIds.indexOf("note-7"));
+assert.ok(rankedIds.indexOf("art_5903") < rankedIds.indexOf("note-11"));
+assert.ok(rankedIds.indexOf("note-15") > rankedIds.indexOf("art_5909"));
+
+const noSignal = [
+  { title: "Alpha", path: "one", text: "zzz", element: "a" },
+  { title: "Beta", path: "two", text: "yyy", element: "b" },
+  { title: "Gamma", path: "three", text: "xxx", element: "c" },
+];
+assert.deepEqual(
+  rankSearchHits(reserveQuery, noSignal, 10).map((hit) => hit.element),
+  ["a", "b", "c"],
+);
+assert.deepEqual(
+  rankSearchHits(
+    "the of and",
+    [
+      {
+        title: "The reserves",
+        path: "of payment",
+        text: "and",
+        element: "first",
+      },
+      { title: "Other", path: "path", text: "text", element: "second" },
+    ],
+    10,
+  ).map((hit) => hit.element),
+  ["first", "second"],
+);
+assert.equal(
+  rankSearchHits(
+    "amendment note",
+    [
+      { title: "Reserves", path: "5903", text: "issuer", element: "section" },
+      {
+        title: "Amendment Note",
+        path: "15 Amendment Note",
+        text: "see reserves",
+        element: "note",
+      },
+    ],
+    2,
+  )[0].element,
+  "note",
+);
+
+assert.equal(
+  citationCoverageNote(5, 23, 10),
+  "Showing 5 of 23. Further rows were not returned in this response.",
+);
+assert.equal(citationCoverageNote(10, 23, 10), "Showing 10 of 23.");
+assert.equal(citationCoverageNote(10, 10, 10), null);
 
 console.log("pandex unit tests passed");

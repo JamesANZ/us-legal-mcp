@@ -42,7 +42,8 @@ assert.equal(truncateForJev("abcdefghij", 6), "abcde…");
 assert.equal(truncateForJev("abc", 3), "abc");
 
 const billText = billToJevText({
-  title: "Guiding and Establishing National Innovation for U.S. Stablecoins Act",
+  title:
+    "Guiding and Establishing National Innovation for U.S. Stablecoins Act",
   shortTitle: "GENIUS Act",
   type: "S",
   number: 1582,
@@ -72,7 +73,10 @@ assert.match(newsText, /crypto/);
 
 assert.equal(formatJevBadge(false, 0.99), "");
 assert.equal(formatJevBadge(true, 0.941), " (Jev 0.94)");
-assert.equal(formatJevFilterNote({ applied: false, dropped: 3, minRelevance: 0.85 }), "");
+assert.equal(
+  formatJevFilterNote({ applied: false, dropped: 3, minRelevance: 0.85 }),
+  "",
+);
 assert.match(
   formatJevFilterNote({
     applied: true,
@@ -86,7 +90,10 @@ assert.match(
 assert.match(noHighConfidenceText("quantum computing", 7), /quantum computing/);
 assert.match(noHighConfidenceText("quantum computing", 7), /7 result/);
 
-assert.equal(isJevEnabled(), Boolean(process.env.TYPESAFE_API_KEY || process.env.JEV_API_KEY));
+assert.equal(
+  isJevEnabled(),
+  Boolean(process.env.TYPESAFE_API_KEY || process.env.JEV_API_KEY),
+);
 
 const passthrough = await filterHighConfidenceMatches(
   "stablecoin reserves",

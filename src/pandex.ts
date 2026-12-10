@@ -5,14 +5,46 @@
 // https://docs.pandex.io/api/operations/get_citations/
 
 import axios from "axios";
+import {
+  FederalRegisterAPI,
+  type FederalRegisterPageDocument,
+} from "./us-legal-apis.js";
 
 export const PANDEX_API_BASE = "https://api.pandex.io";
 export const US_CODE_SOURCE = "us.uscode_olrc";
 export const CFR_SOURCE = "us.ecfr";
+export const FEDERAL_REGISTER_SOURCE = "us.federalregister";
+/** Whole-part reads stay at this cap. */
 export const LEGAL_TEXT_MAX_CHARS = 12000;
+/** Section reads follow pages until this many characters. */
+export const SECTION_TEXT_MAX_CHARS = 40000;
+/** Each appended Federal Register amendment is capped here. */
+export const AMENDMENT_TEXT_MAX_CHARS = 8000;
 const REQUEST_TIMEOUT_MS = 20_000;
 const SEARCH_EXCERPT_CHARS = 400;
 const MAX_DOCUMENT_PAGES = 4;
+const SECTION_MAX_PAGES = 6;
+const SEARCH_FETCH_LIMIT = 10;
+const MAX_AMENDMENT_DOCUMENTS = 3;
+const MAX_CITATION_REQUESTS = 3;
+const SEARCH_STOPWORDS = new Set([
+  "a",
+  "an",
+  "the",
+  "of",
+  "for",
+  "and",
+  "or",
+  "in",
+  "to",
+  "on",
+  "by",
+]);
+const FROM_TOKEN = /^[A-Za-z0-9_.:-]{1,80}$/;
+const AMENDMENT_LINK =
+  /Link to an amendment published at (\d+) FR (\d+), ([A-Za-z]+\.?\s+\d{1,2},\s+\d{4})/g;
+
+const federalRegisterApi = new FederalRegisterAPI();
 
 export function missingPandexKeyMessage(): string {
   return "PANDEX_API_KEY is not set. Set PANDEX_API_KEY to a key from https://pandex.io/key (free tier: 50 requests per day).";
@@ -173,6 +205,7 @@ interface PandexDocumentResponse {
   url?: string | null;
   date?: string | null;
   doc_type?: string;
+  in_force_from?: string | null;
   elements?: PandexDocElement[];
   next?: string | null;
   note?: string | null;
@@ -196,6 +229,8 @@ interface PandexCitationsResponse {
   element?: string | null;
   total?: number;
   note?: string | null;
+  offset?: number;
+  next_offset?: number | null;
   held?: PandexCitationRow[];
   not_held?: PandexCitationRow[];
 }
@@ -306,14 +341,384 @@ function shortExcerpt(
   return flat.substring(0, max) + "...";
 }
 
-function truncateLegalText(text: string): { text: string; truncated: boolean } {
-  if (text.length <= LEGAL_TEXT_MAX_CHARS) {
+function truncateLegalText(
+  text: string,
+  maxChars: number,
+): { text: string; truncated: boolean } {
+  if (text.length <= maxChars) {
     return { text, truncated: false };
   }
   return {
-    text: text.substring(0, LEGAL_TEXT_MAX_CHARS) + "\n\n...[truncated]",
+    text: text.substring(0, maxChars) + "\n\n...[truncated]",
     truncated: true,
   };
+}
+
+export interface RankableHit {
+  title?: string;
+  title_full?: string;
+  path?: string;
+  text?: string;
+}
+
+/** Query words with stopwords removed, in first-seen order. */
+export function queryTokens(query: string): string[] {
+  const raw = query.toLowerCase().match(/[a-z0-9]+/g) || [];
+  const seen = new Set<string>();
+  const tokens: string[] = [];
+  for (const token of raw) {
+    if (SEARCH_STOPWORDS.has(token) || seen.has(token)) continue;
+    seen.add(token);
+    tokens.push(token);
+  }
+  return tokens;
+}
+
+function queryAsksAboutNotes(query: string): boolean {
+  return /\b(amendments?|notes?|editorial)\b/i.test(query);
+}
+
+function isAmendmentOrEditorialNote(titlePath: string): boolean {
+  return /\b(amendment|amendatory|editorial)\s+notes?\b/i.test(titlePath);
+}
+
+/**
+ * Score one search hit. Title and path matches outweigh excerpt-only matches.
+ * Amendment notes and editorial notes are demoted unless the query asks about them.
+ * Returns 0 when the query has no lexical signal.
+ */
+export function scoreSearchHit(query: string, hit: RankableHit): number {
+  const tokens = queryTokens(query);
+  if (tokens.length === 0) return 0;
+  const titlePath =
+    `${hit.title || ""} ${hit.title_full || ""} ${hit.path || ""}`.toLowerCase();
+  const excerpt = (hit.text || "").toLowerCase();
+  let score = 0;
+  for (const token of tokens) {
+    if (titlePath.includes(token)) score += 10;
+    else if (excerpt.includes(token)) score += 2;
+  }
+  if (isAmendmentOrEditorialNote(titlePath) && !queryAsksAboutNotes(query)) {
+    score -= 100;
+  }
+  return score;
+}
+
+/** Stable re-rank. Equal scores keep the original order. Low scores are kept when fewer hits than `limit` were returned. */
+export function rankSearchHits<T extends RankableHit>(
+  query: string,
+  hits: T[],
+  limit: number,
+): T[] {
+  const ranked = hits
+    .map((hit, index) => ({ hit, index, score: scoreSearchHit(query, hit) }))
+    .sort((a, b) => b.score - a.score || a.index - b.index);
+  const capped = Number.isFinite(limit) ? Math.max(0, Math.floor(limit)) : 0;
+  return ranked.slice(0, Math.min(capped, ranked.length)).map((row) => row.hit);
+}
+
+const FR_MONTHS: Record<string, string> = {
+  jan: "01",
+  january: "01",
+  feb: "02",
+  february: "02",
+  mar: "03",
+  march: "03",
+  apr: "04",
+  april: "04",
+  may: "05",
+  jun: "06",
+  june: "06",
+  jul: "07",
+  july: "07",
+  aug: "08",
+  august: "08",
+  sep: "09",
+  sept: "09",
+  september: "09",
+  oct: "10",
+  october: "10",
+  nov: "11",
+  november: "11",
+  dec: "12",
+  december: "12",
+};
+
+export function parseFrPublicationDate(raw: string): string | null {
+  const match = raw.trim().match(/^([A-Za-z]+)\.?\s+(\d{1,2}),\s+(\d{4})$/);
+  if (!match) return null;
+  const month = FR_MONTHS[match[1].toLowerCase()];
+  const day = Number(match[2]);
+  const year = Number(match[3]);
+  if (!month || day < 1 || day > 31 || year < 1900) return null;
+  return `${year}-${month}-${String(day).padStart(2, "0")}`;
+}
+
+export interface AmendmentLink {
+  volume: number;
+  page: number;
+  citation: string;
+  published: string;
+  publishedIso: string | null;
+  raw: string;
+}
+
+/** Unique "Link to an amendment published at N FR P" lines, at most 3. */
+export function parseAmendmentLinks(text: string): AmendmentLink[] {
+  const seen = new Set<string>();
+  const links: AmendmentLink[] = [];
+  for (const match of text.matchAll(AMENDMENT_LINK)) {
+    const volume = Number(match[1]);
+    const page = Number(match[2]);
+    const key = `${volume}:${page}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (links.length >= MAX_AMENDMENT_DOCUMENTS) break;
+    const published = match[3].replace(/\s+/g, " ").trim();
+    links.push({
+      volume,
+      page,
+      citation: `${volume} FR ${page}`,
+      published,
+      publishedIso: parseFrPublicationDate(published),
+      raw: match[0],
+    });
+  }
+  return links;
+}
+
+export interface LoadedAmendment {
+  link: AmendmentLink;
+  loaded: boolean;
+  reason?: string;
+  title?: string;
+  documentType?: string;
+  publicationDate?: string;
+  effectiveDate?: string | null;
+  officialUrl?: string | null;
+  documentCitation?: string | null;
+  text?: string;
+  /** True when the source stopped before the end of the document. */
+  truncated?: boolean;
+}
+
+export function formatPublishedAmendments(items: LoadedAmendment[]): string {
+  if (items.length === 0) return "";
+  const blocks = items.map((item) => {
+    const lines: string[] = [];
+    lines.push(`### ${item.link.citation}`);
+    lines.push(
+      item.link.raw.endsWith(".") ? item.link.raw : `${item.link.raw}.`,
+    );
+    if (!item.loaded) {
+      lines.push(
+        `The text for ${item.link.citation} was not loaded: ${item.reason || "not found"}.`,
+      );
+      return lines.join("\n");
+    }
+    lines.push(`**Citation:** ${item.link.citation}`);
+    if (item.documentCitation && item.documentCitation !== item.link.citation) {
+      lines.push(`**Document citation:** ${item.documentCitation}`);
+    }
+    lines.push(
+      `**Publication date:** ${item.publicationDate || item.link.published}`,
+    );
+    if (item.effectiveDate) {
+      lines.push(`**Effective date:** ${item.effectiveDate}`);
+    }
+    if (item.title) lines.push(`**Title:** ${item.title}`);
+    if (item.documentType)
+      lines.push(`**Document type:** ${item.documentType}`);
+    if (item.officialUrl) lines.push(`**Official URL:** ${item.officialUrl}`);
+    if (item.text && item.text.trim()) {
+      const raw = item.text.trim().replace(/\n\n\.\.\.\[truncated\]$/, "");
+      const limited = truncateLegalText(raw, AMENDMENT_TEXT_MAX_CHARS);
+      const truncated = limited.truncated || Boolean(item.truncated);
+      lines.push("");
+      if (truncated) {
+        lines.push(
+          `#### Amendment text (truncated to ${AMENDMENT_TEXT_MAX_CHARS} characters)`,
+        );
+        lines.push(limited.text);
+        lines.push(
+          `_Amendment text was truncated to ${AMENDMENT_TEXT_MAX_CHARS} characters._`,
+        );
+      } else {
+        lines.push("#### Amendment text");
+        lines.push(limited.text);
+      }
+    }
+    return lines.join("\n");
+  });
+  return [
+    "## Published Federal Register amendments",
+    "",
+    "These documents are published amendments and are NOT the text in force until their effective date.",
+    "",
+    blocks.join("\n\n"),
+  ].join("\n");
+}
+
+export function validateDocumentFrom(
+  from: unknown,
+): string | { error: string } | undefined {
+  if (from === undefined || from === null) return undefined;
+  if (typeof from !== "string") {
+    return {
+      error:
+        "from must be a short continuation token (letters, numbers, underscores, dots, colons, or hyphens).",
+    };
+  }
+  const token = from.trim();
+  if (token === "") return undefined;
+  if (!FROM_TOKEN.test(token)) {
+    return {
+      error:
+        "from must be a short continuation token (letters, numbers, underscores, dots, colons, or hyphens).",
+    };
+  }
+  return token;
+}
+
+export function citationCoverageNote(
+  shown: number,
+  total: number | undefined,
+  requested: number,
+  reason?: string,
+): string | null {
+  const incomplete = shown < requested;
+  const why = reason ? ` (${reason})` : "";
+  if (typeof total === "number") {
+    if (shown >= total) return null;
+    if (incomplete) {
+      return `Showing ${shown} of ${total}. Further rows were not returned in this response${why}.`;
+    }
+    return `Showing ${shown} of ${total}.`;
+  }
+  if (incomplete) {
+    return `Showing ${shown} citation(s). Further rows were not returned in this response${why}.`;
+  }
+  return null;
+}
+
+export interface AmendmentSources {
+  searchPandexFederalRegister: (
+    citation: string,
+  ) => Promise<PandexSearchHit[] | { error: string }>;
+  readPandexDocument: (
+    id: string,
+    element?: string,
+  ) => Promise<
+    | {
+        title?: string;
+        url?: string | null;
+        date?: string | null;
+        docType?: string;
+        effectiveDate?: string | null;
+        text: string;
+        truncated: boolean;
+      }
+    | { error: string }
+  >;
+  findFederalRegister: (
+    link: AmendmentLink,
+    cfr?: { title: number; part?: string },
+  ) => Promise<{ document: FederalRegisterPageDocument } | { error: string }>;
+  readFederalRegisterText: (
+    doc: FederalRegisterPageDocument,
+  ) => Promise<{ text: string } | { error: string }>;
+}
+
+function citationInHit(hit: PandexSearchHit, citation: string): boolean {
+  const hay = [hit.title, hit.title_full, hit.path, hit.text, hit.id, hit.url]
+    .filter((part): part is string => Boolean(part))
+    .join("\n");
+  const pattern = citation.trim().replace(/\s+/g, "\\s+");
+  return new RegExp(`\\b${pattern}\\b`, "i").test(hay);
+}
+
+async function loadOneAmendment(
+  link: AmendmentLink,
+  sources: AmendmentSources,
+  cfr?: { title: number; part?: string },
+): Promise<LoadedAmendment> {
+  let pandexMiss = "";
+  try {
+    const found = await sources.searchPandexFederalRegister(link.citation);
+    if (!("error" in found)) {
+      const hit = found.find(
+        (candidate) => candidate.id && citationInHit(candidate, link.citation),
+      );
+      if (hit?.id) {
+        const read = await sources.readPandexDocument(hit.id, hit.element);
+        if (!("error" in read)) {
+          return {
+            link,
+            loaded: true,
+            title: read.title,
+            documentType: read.docType,
+            publicationDate: read.date || link.publishedIso || link.published,
+            effectiveDate: read.effectiveDate,
+            officialUrl: read.url,
+            documentCitation: link.citation,
+            text: read.text,
+            truncated: read.truncated,
+          };
+        }
+        pandexMiss = read.error;
+      }
+    } else {
+      pandexMiss = found.error;
+    }
+  } catch (error) {
+    pandexMiss = error instanceof Error ? error.message : "not found";
+  }
+
+  let fr: { document: FederalRegisterPageDocument } | { error: string };
+  try {
+    fr = await sources.findFederalRegister(link, cfr);
+  } catch (error) {
+    fr = { error: error instanceof Error ? error.message : "not found" };
+  }
+  if ("error" in fr) {
+    const reason = pandexMiss ? `${fr.error}. Pandex: ${pandexMiss}` : fr.error;
+    return { link, loaded: false, reason };
+  }
+  let body: { text: string } | { error: string };
+  try {
+    body = await sources.readFederalRegisterText(fr.document);
+  } catch (error) {
+    body = { error: error instanceof Error ? error.message : "not found" };
+  }
+  if ("error" in body) {
+    return { link, loaded: false, reason: body.error };
+  }
+  return {
+    link,
+    loaded: true,
+    title: fr.document.title,
+    documentType: fr.document.documentType,
+    publicationDate:
+      fr.document.publicationDate || link.publishedIso || link.published,
+    effectiveDate: fr.document.effectiveOn,
+    officialUrl: fr.document.htmlUrl || null,
+    documentCitation: fr.document.citation,
+    text: body.text,
+  };
+}
+
+export async function resolvePublishedAmendments(
+  text: string,
+  sources: AmendmentSources,
+  cfr?: { title: number; part?: string },
+): Promise<string> {
+  const links = parseAmendmentLinks(text);
+  if (links.length === 0) return "";
+  const loaded: LoadedAmendment[] = [];
+  for (const link of links) {
+    loaded.push(await loadOneAmendment(link, sources, cfr));
+  }
+  return formatPublishedAmendments(loaded);
 }
 
 function formatUsCodeLabel(
@@ -383,15 +788,24 @@ function elementsToText(elements: PandexDocElement[]): string {
     .join("\n\n");
 }
 
+interface ReadLimits {
+  maxChars: number;
+  maxPages: number;
+  from?: string;
+}
+
 async function readDocument(
   id: string,
   elementCandidates: string[],
+  limits: ReadLimits,
 ): Promise<
   | {
       doc: PandexDocumentResponse;
       text: string;
       truncated: boolean;
       element?: string;
+      next: string | null;
+      maxChars: number;
     }
   | { error: string }
 > {
@@ -417,19 +831,30 @@ async function readDocument(
   };
 
   let first: PandexDocumentResponse | null = null;
-  for (const candidate of attempts) {
+  if (limits.from) {
     try {
-      first = await fetchPage(candidate || undefined);
-      chosen = candidate;
-      lastError = null;
-      break;
+      first = await fetchPage(undefined, limits.from);
+      chosen = limits.from;
     } catch (error) {
       const httpError =
         error instanceof PandexHttpError ? error : formatPandexError(error);
-      lastError = httpError;
-      // 404 is not counted against the free-tier quota. Try the other
-      // documented element form (written number, then art_* id).
-      if (httpError.status !== 404) break;
+      return { error: httpError.message };
+    }
+  } else {
+    for (const candidate of attempts) {
+      try {
+        first = await fetchPage(candidate || undefined);
+        chosen = candidate;
+        lastError = null;
+        break;
+      } catch (error) {
+        const httpError =
+          error instanceof PandexHttpError ? error : formatPandexError(error);
+        lastError = httpError;
+        // 404 is not counted against the free-tier quota. Try the other
+        // documented element form (written number, then art_* id).
+        if (httpError.status !== 404) break;
+      }
     }
   }
   if (!first) {
@@ -439,28 +864,25 @@ async function readDocument(
   const chunks: string[] = [elementsToText(first.elements || [])];
   const seen = new Set<string>();
   let next = first.next || null;
-  let doc = first;
-  for (let page = 1; page < MAX_DOCUMENT_PAGES && next; page++) {
-    if (chunks.join("\n\n").length >= LEGAL_TEXT_MAX_CHARS) break;
+  for (let page = 1; page < limits.maxPages && next; page++) {
+    if (chunks.join("\n\n").length >= limits.maxChars) break;
     if (seen.has(next)) break;
     seen.add(next);
     try {
-      doc = await fetchPage(undefined, next);
+      const doc = await fetchPage(undefined, next);
+      const chunk = elementsToText(doc.elements || []);
+      if (chunk) chunks.push(chunk);
+      next = doc.next || null;
     } catch (error) {
       const httpError =
         error instanceof PandexHttpError ? error : formatPandexError(error);
       chunks.push(`\n\n_Stopped reading early: ${httpError.message}_`);
       break;
     }
-    const chunk = elementsToText(doc.elements || []);
-    if (chunk) chunks.push(chunk);
-    next = doc.next || null;
   }
 
   const combined = chunks.join("\n\n").trim();
-  const limited = truncateLegalText(combined);
-  const stoppedEarly =
-    Boolean(next) && chunks.join("\n\n").length >= LEGAL_TEXT_MAX_CHARS;
+  const limited = truncateLegalText(combined, limits.maxChars);
   const elementId =
     first.elements?.find((element) => element.element)?.element ||
     chosen ||
@@ -468,36 +890,92 @@ async function readDocument(
   return {
     doc: first,
     text: limited.text,
-    truncated:
-      limited.truncated ||
-      stoppedEarly ||
-      Boolean(next && pageLimitHit(seen, next)),
+    truncated: limited.truncated || Boolean(next),
     element: elementId,
+    next,
+    maxChars: limits.maxChars,
   };
-}
-
-function pageLimitHit(seen: Set<string>, next: string | null): boolean {
-  return Boolean(next) && seen.size >= MAX_DOCUMENT_PAGES - 1;
 }
 
 function renderDocumentText(
   lines: string[],
   text: string,
   truncated: boolean,
+  maxChars: number,
+  next?: string | null,
   note?: string | null,
 ): string {
   if (!text) {
     lines.push("\n_Pandex returned the document but no section text._");
   } else if (truncated) {
-    lines.push(`\n## Text (truncated to ${LEGAL_TEXT_MAX_CHARS} chars)\n`);
+    lines.push(`\n## Text (truncated to ${maxChars} characters)\n`);
     lines.push(text);
-    lines.push("\n_Text was truncated to 12000 characters._");
+    const cursor = next ? ` Continue by passing from \`${next}\`.` : "";
+    lines.push(`\n_Text was truncated to ${maxChars} characters.${cursor}_`);
   } else {
     lines.push("\n## Text\n");
     lines.push(text);
   }
   if (note) lines.push(`\n${note}`);
   return lines.join("\n");
+}
+
+function defaultAmendmentSources(): AmendmentSources {
+  return {
+    searchPandexFederalRegister: async (citation) => {
+      try {
+        const response = await pandexPost<PandexSearchResponse>("/v1/search", {
+          query: citation,
+          source: FEDERAL_REGISTER_SOURCE,
+          limit: 5,
+        });
+        return Array.isArray(response.hits) ? response.hits : [];
+      } catch (error) {
+        const httpError =
+          error instanceof PandexHttpError ? error : formatPandexError(error);
+        return { error: httpError.message };
+      }
+    },
+    readPandexDocument: async (id, element) => {
+      const read = await readDocument(id, element ? [element] : [], {
+        maxChars: AMENDMENT_TEXT_MAX_CHARS,
+        maxPages: MAX_DOCUMENT_PAGES,
+      });
+      if ("error" in read) return { error: read.error };
+      return {
+        title: read.doc.title,
+        url: read.doc.url,
+        date: read.doc.date,
+        docType: read.doc.doc_type,
+        effectiveDate: read.doc.in_force_from ?? null,
+        text: read.text.replace(/\n\n\.\.\.\[truncated\]$/, ""),
+        truncated: read.truncated,
+      };
+    },
+    findFederalRegister: (link, cfr) =>
+      federalRegisterApi.findDocumentByVolumeAndPage(link.volume, link.page, {
+        publicationDate: link.publishedIso,
+        cfrTitle: cfr?.title,
+        cfrPart: cfr?.part,
+      }),
+    readFederalRegisterText: (doc) => federalRegisterApi.readDocumentBody(doc),
+  };
+}
+
+function sectionReadLimits(from?: string): ReadLimits {
+  return {
+    maxChars: SECTION_TEXT_MAX_CHARS,
+    maxPages: SECTION_MAX_PAGES,
+    from,
+  };
+}
+
+function partReadLimits(from?: string): ReadLimits {
+  return {
+    maxChars: LEGAL_TEXT_MAX_CHARS,
+    maxPages: MAX_DOCUMENT_PAGES,
+    from,
+  };
 }
 
 export async function searchUsCode(
@@ -513,12 +991,17 @@ export async function searchUsCode(
     const response = await pandexPost<PandexSearchResponse>("/v1/search", {
       query: q,
       source: US_CODE_SOURCE,
-      limit: capped,
+      limit: SEARCH_FETCH_LIMIT,
     });
+    const hits = rankSearchHits(
+      q,
+      Array.isArray(response.hits) ? response.hits : [],
+      capped,
+    );
     return formatSearchResults(
       "United States Code search",
       q,
-      response,
+      { ...response, hits },
       (hit) => formatUsCodeLabel(hit.id, hit.element),
     );
   } catch (error) {
@@ -532,6 +1015,7 @@ export async function getUsCodeSection(args: {
   title?: unknown;
   section?: unknown;
   at?: unknown;
+  from?: unknown;
 }): Promise<string> {
   const missing = requireKey();
   if (missing) return missing;
@@ -548,14 +1032,17 @@ export async function getUsCodeSection(args: {
     String(args.section),
   );
   if ("error" in locator) return locator.error;
+  const from = validateDocumentFrom(args?.from);
+  if (from && typeof from !== "string") return from.error;
 
   // The US Code example posts the section number as written ("1983").
   // The element id in that response is "art_1983". Try the written number
   // first, then the element id. A 404 is not charged against the daily limit.
-  const read = await readDocument(locator.id, [
-    locator.section,
-    locator.element,
-  ]);
+  const read = await readDocument(
+    locator.id,
+    [locator.section, locator.element],
+    sectionReadLimits(typeof from === "string" ? from : undefined),
+  );
   if ("error" in read) {
     return `Could not resolve ${locator.title} U.S.C. § ${locator.section} (document ${locator.id}). ${read.error}`;
   }
@@ -570,7 +1057,19 @@ export async function getUsCodeSection(args: {
   lines.push(`**Document id:** ${read.doc.id || locator.id}`);
   lines.push(`**Element id:** ${elementId}`);
   if (read.doc.url) lines.push(`**Source:** ${read.doc.url}`);
-  return renderDocumentText(lines, read.text, read.truncated, read.doc.note);
+  const body = renderDocumentText(
+    lines,
+    read.text,
+    read.truncated,
+    read.maxChars,
+    read.next,
+    read.doc.note,
+  );
+  const amendments = await resolvePublishedAmendments(
+    read.text,
+    defaultAmendmentSources(),
+  );
+  return amendments ? `${body}\n\n${amendments}` : body;
 }
 
 export async function searchCfr(
@@ -586,12 +1085,17 @@ export async function searchCfr(
     const response = await pandexPost<PandexSearchResponse>("/v1/search", {
       query: q,
       source: CFR_SOURCE,
-      limit: capped,
+      limit: SEARCH_FETCH_LIMIT,
     });
+    const hits = rankSearchHits(
+      q,
+      Array.isArray(response.hits) ? response.hits : [],
+      capped,
+    );
     return formatSearchResults(
       "Code of Federal Regulations search",
       q,
-      response,
+      { ...response, hits },
       (hit) => formatCfrLabel(hit.id, hit.element),
     );
   } catch (error) {
@@ -606,6 +1110,7 @@ export async function getCfrText(args: {
   part?: unknown;
   section?: unknown;
   at?: unknown;
+  from?: unknown;
 }): Promise<string> {
   const missing = requireKey();
   if (missing) return missing;
@@ -623,11 +1128,20 @@ export async function getCfrText(args: {
     args.section !== undefined ? String(args.section) : undefined,
   );
   if ("error" in locator) return locator.error;
+  const from = validateDocumentFrom(args?.from);
+  if (from && typeof from !== "string") return from.error;
 
   const candidates = [locator.element, locator.section].filter(
     (value): value is string => Boolean(value),
   );
-  const read = await readDocument(locator.id, candidates);
+  const continuation = typeof from === "string" ? from : undefined;
+  const read = await readDocument(
+    locator.id,
+    candidates,
+    locator.section
+      ? sectionReadLimits(continuation)
+      : partReadLimits(continuation),
+  );
   if ("error" in read) {
     const target = locator.section
       ? `${locator.title} CFR § ${locator.section}`
@@ -647,7 +1161,20 @@ export async function getCfrText(args: {
     lines.push(`**Element id:** ${read.element || locator.element}`);
   }
   if (read.doc.url) lines.push(`**Source:** ${read.doc.url}`);
-  return renderDocumentText(lines, read.text, read.truncated, read.doc.note);
+  const body = renderDocumentText(
+    lines,
+    read.text,
+    read.truncated,
+    read.maxChars,
+    read.next,
+    read.doc.note,
+  );
+  const amendments = await resolvePublishedAmendments(
+    read.text,
+    defaultAmendmentSources(),
+    { title: locator.title, part: locator.part },
+  );
+  return amendments ? `${body}\n\n${amendments}` : body;
 }
 
 function formatCitationRows(
@@ -694,43 +1221,111 @@ export async function getUsCodeCitations(args: {
   if ("error" in locator) return locator.error;
   const capped = clampLimit(args.limit, 10, 20);
 
-  const requestCitations = (element: string) =>
-    pandexPost<PandexCitationsResponse>("/v1/citations", {
+  const fetchCitationPage = (element: string, offset?: number) => {
+    const body: Record<string, unknown> = {
       id: locator.id,
       element,
       limit: capped,
       direction: "in",
       order: "leading",
-    });
+      max_tokens: 8000,
+    };
+    if (offset !== undefined) body.offset = offset;
+    return pandexPost<PandexCitationsResponse>("/v1/citations", body);
+  };
 
-  let response: PandexCitationsResponse;
+  const collect = async (
+    element: string,
+  ): Promise<
+    | {
+        response: PandexCitationsResponse;
+        held: PandexCitationRow[];
+        notHeld: PandexCitationRow[];
+        pageError?: string;
+      }
+    | { error: PandexHttpError }
+  > => {
+    const held: PandexCitationRow[] = [];
+    const notHeld: PandexCitationRow[] = [];
+    let first: PandexCitationsResponse | null = null;
+    let offset: number | undefined;
+    const seenOffsets = new Set<number>();
+    let pageError: string | undefined;
+    for (let request = 0; request < MAX_CITATION_REQUESTS; request++) {
+      if (held.length + notHeld.length >= capped) break;
+      if (offset !== undefined) {
+        if (seenOffsets.has(offset)) break;
+        seenOffsets.add(offset);
+      }
+      let page: PandexCitationsResponse;
+      try {
+        page = await fetchCitationPage(element, offset);
+      } catch (error) {
+        const httpError =
+          error instanceof PandexHttpError ? error : formatPandexError(error);
+        if (!first) return { error: httpError };
+        pageError = httpError.message;
+        break;
+      }
+      if (!first) first = page;
+      const pageHeld = Array.isArray(page.held) ? page.held : [];
+      const pageNotHeld = Array.isArray(page.not_held) ? page.not_held : [];
+      if (pageHeld.length === 0 && pageNotHeld.length === 0) break;
+      held.push(...pageHeld);
+      notHeld.push(...pageNotHeld);
+      const next = page.next_offset;
+      if (typeof next !== "number") break;
+      if (offset !== undefined && next <= offset) break;
+      if (offset === undefined && next <= 0) break;
+      offset = next;
+    }
+    return {
+      response: first as PandexCitationsResponse,
+      held,
+      notHeld,
+      pageError,
+    };
+  };
+
+  let collected: Awaited<ReturnType<typeof collect>>;
   try {
-    response = await requestCitations(locator.section);
+    collected = await collect(locator.section);
   } catch (error) {
     const httpError =
       error instanceof PandexHttpError ? error : formatPandexError(error);
-    if (httpError.status === 404 && locator.section !== locator.element) {
-      try {
-        response = await requestCitations(locator.element);
-      } catch (retryError) {
-        const retry =
-          retryError instanceof PandexHttpError
-            ? retryError
-            : formatPandexError(retryError);
-        return `Could not resolve ${locator.title} U.S.C. § ${locator.section} (document ${locator.id}, element ${locator.element}). ${retry.message}`;
-      }
-    } else if (httpError.status === 404) {
-      return `Could not resolve ${locator.title} U.S.C. § ${locator.section} (document ${locator.id}, element ${locator.element}). ${httpError.message}`;
-    } else {
-      return `**Error looking up citations for ${locator.title} U.S.C. § ${locator.section}:** ${httpError.message}`;
+    collected = { error: httpError };
+  }
+  if ("error" in collected && collected.error.status === 404) {
+    if (locator.section !== locator.element) {
+      collected = await collect(locator.element);
     }
   }
+  if ("error" in collected) {
+    const httpError = collected.error;
+    if (httpError.status === 404) {
+      return `Could not resolve ${locator.title} U.S.C. § ${locator.section} (document ${locator.id}, element ${locator.element}). ${httpError.message}`;
+    }
+    return `**Error looking up citations for ${locator.title} U.S.C. § ${locator.section}:** ${httpError.message}`;
+  }
 
-  const held = Array.isArray(response.held) ? response.held : [];
-  const notHeld = Array.isArray(response.not_held) ? response.not_held : [];
+  const shownHeld: PandexCitationRow[] = [];
+  const shownNotHeld: PandexCitationRow[] = [];
+  let shown = 0;
+  for (const row of collected.held) {
+    if (shown >= capped) break;
+    shownHeld.push(row);
+    shown += 1;
+  }
+  for (const row of collected.notHeld) {
+    if (shown >= capped) break;
+    shownNotHeld.push(row);
+    shown += 1;
+  }
+
+  const response = collected.response;
   const elementId = response.element || locator.element;
   const header = `# Citations of ${locator.title} U.S.C. § ${locator.section}\n\n**Document id:** ${response.id || locator.id}\n**Element id:** ${elementId}\n**Order:** leading first`;
-  if (held.length === 0 && notHeld.length === 0) {
+  if (shown === 0) {
     const note = response.note ? `\n\n${response.note}` : "";
     return `${header}\n\nNo citations were returned for this section. Pandex did not list any document that cites it.${note}`;
   }
@@ -738,12 +1333,19 @@ export async function getUsCodeCitations(args: {
   if (typeof response.total === "number") {
     parts.push(`**Total:** ${response.total}`);
   }
-  if (held.length) {
-    parts.push(`## Held by Pandex\n\n${formatCitationRows(held, 1)}`);
+  const coverage = citationCoverageNote(
+    shown,
+    response.total,
+    capped,
+    collected.pageError,
+  );
+  if (coverage) parts.push(`**${coverage}**`);
+  if (shownHeld.length) {
+    parts.push(`## Held by Pandex\n\n${formatCitationRows(shownHeld, 1)}`);
   }
-  if (notHeld.length) {
+  if (shownNotHeld.length) {
     parts.push(
-      `## Cited as written (not held)\n\n${formatCitationRows(notHeld, held.length + 1)}`,
+      `## Cited as written (not held)\n\n${formatCitationRows(shownNotHeld, shownHeld.length + 1)}`,
     );
   }
   if (response.note) parts.push(response.note);
