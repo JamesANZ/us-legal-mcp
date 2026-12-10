@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import {
   citationCoverageNote,
+  citationNextOffset,
   cfrLocator,
+  elementStaysOn,
+  takeElementsForSection,
+  visibleDocumentNote,
   cfrPointInTimeMessage,
   formatPublishedAmendments,
   getCfrText,
@@ -22,6 +26,8 @@ import {
   type LoadedAmendment,
 } from "./pandex.js";
 import {
+  govinfoFederalRegisterHtml,
+  isBlockedRegisterText,
   selectFederalRegisterPageDocument,
   stripFederalRegisterMarkup,
   type FederalRegisterPageDocument,
@@ -312,6 +318,12 @@ assert.equal(
   stripFederalRegisterMarkup("<p>Hello <b>FR</b></p>").includes("<b>"),
   false,
 );
+assert.equal(
+  stripFederalRegisterMarkup(
+    "Final Rule\n\u0000\u0000Federal Register / Vol. 91",
+  ),
+  "Final Rule\nFederal Register / Vol. 91",
+);
 
 const reserveQuery = "payment stablecoin issuer reserve requirements";
 const reserveHits = [
@@ -411,5 +423,76 @@ assert.equal(
 );
 assert.equal(citationCoverageNote(10, 23, 10), "Showing 10 of 23.");
 assert.equal(citationCoverageNote(10, 10, 10), null);
+assert.equal(
+  citationNextOffset("Lines 1–5 of 23; the next ones: offset=5.", undefined),
+  5,
+);
+assert.equal(citationNextOffset("offset=5", undefined, 5), undefined);
+assert.equal(citationNextOffset(undefined, 10, 5), 10);
+assert.equal(citationNextOffset("the next ones: offset=5.", 0), 5);
+
+const liveReserveOrder = rankSearchHits(
+  reserveQuery,
+  [
+    {
+      title: "Title 12",
+      path: "5910 Treatment of payment stablecoin issuers in insolvency proceedings",
+      text: "proceeding of a permitted payment stablecoin issuer",
+      element: "art_5910",
+    },
+    {
+      title: "Title 12",
+      path: "5909 Custody of payment stablecoin reserve and collateral",
+      text: "payment stablecoin reserves of a permitted payment stablecoin issuer",
+      element: "art_5909",
+    },
+    {
+      title: "Title 11",
+      path: "11 BANKRUPTCY",
+      text: "payment stablecoin reserves required under the GENIUS Act were amended",
+      element: "txt_u51",
+    },
+  ],
+  3,
+);
+assert.equal(liveReserveOrder[0].element, "art_5909");
+assert.equal(liveReserveOrder[2].element, "txt_u51");
+
+assert.equal(elementStaysOn("art_5903", "art_5903"), true);
+assert.equal(elementStaysOn("art_5903_note", "art_5903"), true);
+assert.equal(elementStaysOn("art_5904", "art_5903"), false);
+assert.equal(elementStaysOn("ednote_1", "art_5903"), true);
+const sliced = takeElementsForSection(
+  [
+    { element: "art_5903", label: "5903", text: "reserves" },
+    { element: "art_5904", label: "5904", text: "subsidiaries" },
+  ],
+  "art_5903",
+);
+assert.equal(sliced.leftSection, true);
+assert.equal(sliced.elements.length, 1);
+assert.equal(
+  visibleDocumentNote(
+    "Cut after a whole paragraph. Read on with `from`.",
+    false,
+  ),
+  null,
+);
+assert.match(
+  visibleDocumentNote("No day this text came into force is held.", false) || "",
+  /into force/,
+);
+
+assert.equal(
+  govinfoFederalRegisterHtml("2026-10-23", "2026-21706"),
+  "https://www.govinfo.gov/content/pkg/FR-2026-10-23/html/2026-21706.htm",
+);
+assert.equal(
+  isBlockedRegisterText(
+    "Federal Register :: Request Access potentially automated CAPTCHA",
+  ),
+  true,
+);
+assert.equal(isBlockedRegisterText("payment stablecoin reserves"), false);
 
 console.log("pandex unit tests passed");

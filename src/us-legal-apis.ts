@@ -227,7 +227,26 @@ export interface FederalRegisterPageDocument {
   htmlUrl: string;
   rawTextUrl?: string;
   bodyHtmlUrl?: string;
+  govinfoHtmlUrl?: string;
+  abstract?: string;
   cfrReferences: Array<{ title?: number; part?: string }>;
+}
+
+/** GovInfo serves the Federal Register granule without the register's bot check. */
+export function govinfoFederalRegisterHtml(
+  publicationDate: string,
+  documentNumber: string,
+): string | undefined {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(publicationDate)) return undefined;
+  if (!/^[A-Za-z0-9._-]+$/.test(documentNumber)) return undefined;
+  return `https://www.govinfo.gov/content/pkg/FR-${publicationDate}/html/${documentNumber}.htm`;
+}
+
+export function isBlockedRegisterText(text: string): boolean {
+  return (
+    /Request Access/i.test(text) &&
+    /(?:CAPTCHA|potentially automated)/i.test(text)
+  );
 }
 
 /**
@@ -279,6 +298,7 @@ export function selectFederalRegisterPageDocument(
 
 export function stripFederalRegisterMarkup(input: string): string {
   return input
+    .replace(/\u0000/g, "")
     .replace(/<script[\s\S]*?<\/script>/gi, "")
     .replace(/<style[\s\S]*?<\/style>/gi, "")
     .replace(/<br\s*\/?>/gi, "\n")
@@ -1295,11 +1315,12 @@ export class FederalRegisterAPI {
   async readDocumentBody(doc: {
     rawTextUrl?: string;
     bodyHtmlUrl?: string;
-  }): Promise<{ text: string } | { error: string }> {
-    const urls = [doc.rawTextUrl, doc.bodyHtmlUrl].filter(
+    govinfoHtmlUrl?: string;
+    abstract?: string;
+  }): Promise<{ text: string; abstractOnly?: boolean } | { error: string }> {
+    const urls = [doc.govinfoHtmlUrl, doc.rawTextUrl, doc.bodyHtmlUrl].filter(
       (url): url is string => Boolean(url),
     );
-    if (urls.length === 0) return { error: "not found" };
     let lastError = "not found";
     for (const url of urls) {
       try {
@@ -1307,14 +1328,21 @@ export class FederalRegisterAPI {
           timeout: 20000,
           responseType: "text",
           transformResponse: [(data) => data],
+          headers: { "User-Agent": "us-legal-mcp" },
         });
         const text = stripFederalRegisterMarkup(String(response.data || ""));
-        if (text) return { text };
+        if (text && !isBlockedRegisterText(text)) return { text };
+        if (text && isBlockedRegisterText(text)) {
+          lastError = "the Federal Register blocked the full-text download";
+          continue;
+        }
         lastError = "not found";
       } catch (error) {
         lastError = federalRegisterError(error);
       }
     }
+    const abstract = doc.abstract?.trim();
+    if (abstract) return { text: abstract, abstractOnly: true };
     return { error: lastError };
   }
 
@@ -1338,6 +1366,7 @@ export class FederalRegisterAPI {
       "html_url",
       "raw_text_url",
       "body_html_url",
+      "abstract",
       "cfr_references",
     ]) {
       params.append("fields[]", field);
@@ -1392,6 +1421,11 @@ function mapFederalRegisterPageDocument(
     startPage,
     endPage: Number.isFinite(endRaw) ? endRaw : startPage,
     htmlUrl: String(doc.html_url || ""),
+    govinfoHtmlUrl: govinfoFederalRegisterHtml(
+      String(doc.publication_date || ""),
+      String(doc.document_number || ""),
+    ),
+    abstract: typeof doc.abstract === "string" ? doc.abstract : undefined,
     rawTextUrl:
       typeof doc.raw_text_url === "string" ? doc.raw_text_url : undefined,
     bodyHtmlUrl:

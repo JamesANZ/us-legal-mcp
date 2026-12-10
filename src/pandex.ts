@@ -359,6 +359,7 @@ export interface RankableHit {
   title_full?: string;
   path?: string;
   text?: string;
+  element?: string;
 }
 
 /** Query words with stopwords removed, in first-seen order. */
@@ -382,12 +383,26 @@ function isAmendmentOrEditorialNote(titlePath: string): boolean {
   return /\b(amendment|amendatory|editorial)\s+notes?\b/i.test(titlePath);
 }
 
+/** OLRC amendment notes are elements such as `txt_u51`, not a section. */
+function isCodifiedNoteElement(element: string | undefined): boolean {
+  return /^txt_/i.test(element || "");
+}
+
+function tokenPattern(token: string): RegExp {
+  return new RegExp(`\\b${token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`, "i");
+}
+
 /**
  * Score one search hit. Title and path matches outweigh excerpt-only matches.
- * Amendment notes and editorial notes are demoted unless the query asks about them.
+ * A token that appears in fewer hits counts more. Amendment notes and editorial
+ * notes are demoted unless the query asks about them.
  * Returns 0 when the query has no lexical signal.
  */
-export function scoreSearchHit(query: string, hit: RankableHit): number {
+export function scoreSearchHit(
+  query: string,
+  hit: RankableHit,
+  documentFrequency?: Map<string, number>,
+): number {
   const tokens = queryTokens(query);
   if (tokens.length === 0) return 0;
   const titlePath =
@@ -395,10 +410,16 @@ export function scoreSearchHit(query: string, hit: RankableHit): number {
   const excerpt = (hit.text || "").toLowerCase();
   let score = 0;
   for (const token of tokens) {
-    if (titlePath.includes(token)) score += 10;
-    else if (excerpt.includes(token)) score += 2;
+    const pattern = tokenPattern(token);
+    const rarity = documentFrequency?.get(token) || 1;
+    if (pattern.test(titlePath)) score += 10 / rarity;
+    else if (pattern.test(excerpt)) score += 2 / rarity;
   }
-  if (isAmendmentOrEditorialNote(titlePath) && !queryAsksAboutNotes(query)) {
+  if (
+    !queryAsksAboutNotes(query) &&
+    (isAmendmentOrEditorialNote(titlePath) ||
+      isCodifiedNoteElement(hit.element))
+  ) {
     score -= 100;
   }
   return score;
@@ -410,8 +431,24 @@ export function rankSearchHits<T extends RankableHit>(
   hits: T[],
   limit: number,
 ): T[] {
+  const tokens = queryTokens(query);
+  const documentFrequency = new Map<string, number>();
+  for (const token of tokens) {
+    const pattern = tokenPattern(token);
+    let count = 0;
+    for (const hit of hits) {
+      const hay =
+        `${hit.title || ""} ${hit.title_full || ""} ${hit.path || ""} ${hit.text || ""}`.toLowerCase();
+      if (pattern.test(hay)) count += 1;
+    }
+    documentFrequency.set(token, Math.max(count, 1));
+  }
   const ranked = hits
-    .map((hit, index) => ({ hit, index, score: scoreSearchHit(query, hit) }))
+    .map((hit, index) => ({
+      hit,
+      index,
+      score: scoreSearchHit(query, hit, documentFrequency),
+    }))
     .sort((a, b) => b.score - a.score || a.index - b.index);
   const capped = Number.isFinite(limit) ? Math.max(0, Math.floor(limit)) : 0;
   return ranked.slice(0, Math.min(capped, ranked.length)).map((row) => row.hit);
@@ -498,6 +535,8 @@ export interface LoadedAmendment {
   officialUrl?: string | null;
   documentCitation?: string | null;
   text?: string;
+  /** True when only the Federal Register abstract was available. */
+  abstractOnly?: boolean;
   /** True when the source stopped before the end of the document. */
   truncated?: boolean;
 }
@@ -535,7 +574,13 @@ export function formatPublishedAmendments(items: LoadedAmendment[]): string {
       const limited = truncateLegalText(raw, AMENDMENT_TEXT_MAX_CHARS);
       const truncated = limited.truncated || Boolean(item.truncated);
       lines.push("");
-      if (truncated) {
+      if (item.abstractOnly) {
+        lines.push("#### Abstract");
+        lines.push(
+          "The full rule text could not be downloaded. This is the Federal Register abstract.",
+        );
+        lines.push(limited.text);
+      } else if (truncated) {
         lines.push(
           `#### Amendment text (truncated to ${AMENDMENT_TEXT_MAX_CHARS} characters)`,
         );
@@ -578,6 +623,27 @@ export function validateDocumentFrom(
     };
   }
   return token;
+}
+
+function citationRowKey(row: PandexCitationRow): string {
+  return [row.id, row.target, row.title, row.quote].filter(Boolean).join("|");
+}
+
+/** Next citations page. Pandex puts this in `next_offset` or in the note as `offset=5`. */
+export function citationNextOffset(
+  note: string | null | undefined,
+  nextOffset: number | null | undefined,
+  current?: number,
+): number | undefined {
+  const fromNote = note?.match(/offset\s*=\s*(\d+)/);
+  const parsed = fromNote ? Number(fromNote[1]) : undefined;
+  const floor = current === undefined ? 0 : current;
+  const candidates = [parsed, nextOffset].filter(
+    (value): value is number =>
+      typeof value === "number" && Number.isFinite(value) && value > floor,
+  );
+  if (candidates.length === 0) return undefined;
+  return Math.min(...candidates);
 }
 
 export function citationCoverageNote(
@@ -626,7 +692,7 @@ export interface AmendmentSources {
   ) => Promise<{ document: FederalRegisterPageDocument } | { error: string }>;
   readFederalRegisterText: (
     doc: FederalRegisterPageDocument,
-  ) => Promise<{ text: string } | { error: string }>;
+  ) => Promise<{ text: string; abstractOnly?: boolean } | { error: string }>;
 }
 
 function citationInHit(hit: PandexSearchHit, citation: string): boolean {
@@ -684,7 +750,7 @@ async function loadOneAmendment(
     const reason = pandexMiss ? `${fr.error}. Pandex: ${pandexMiss}` : fr.error;
     return { link, loaded: false, reason };
   }
-  let body: { text: string } | { error: string };
+  let body: { text: string; abstractOnly?: boolean } | { error: string };
   try {
     body = await sources.readFederalRegisterText(fr.document);
   } catch (error) {
@@ -704,6 +770,7 @@ async function loadOneAmendment(
     officialUrl: fr.document.htmlUrl || null,
     documentCitation: fr.document.citation,
     text: body.text,
+    abstractOnly: body.abstractOnly,
   };
 }
 
@@ -792,6 +859,49 @@ interface ReadLimits {
   maxChars: number;
   maxPages: number;
   from?: string;
+  /** When set, stop once a later element id is a different section. */
+  stayOnElement?: string;
+}
+
+export function elementStaysOn(
+  elementId: string | undefined,
+  requested: string | undefined,
+): boolean {
+  if (!requested || !elementId) return true;
+  if (elementId === requested) return true;
+  if (
+    elementId.startsWith(`${requested}_`) ||
+    elementId.startsWith(`${requested}-`)
+  ) {
+    return true;
+  }
+  // Another article is the next section. Notes and editorial elements stay.
+  if (/^art_/i.test(requested) && /^art_/i.test(elementId)) return false;
+  return true;
+}
+
+export function takeElementsForSection(
+  elements: PandexDocElement[],
+  requested?: string,
+): { elements: PandexDocElement[]; leftSection: boolean } {
+  if (!requested) return { elements, leftSection: false };
+  const kept: PandexDocElement[] = [];
+  for (const element of elements) {
+    if (element.element && !elementStaysOn(element.element, requested)) {
+      return { elements: kept, leftSection: true };
+    }
+    kept.push(element);
+  }
+  return { elements: kept, leftSection: false };
+}
+
+export function visibleDocumentNote(
+  note: string | null | undefined,
+  truncated: boolean,
+): string | null {
+  if (!note) return null;
+  if (!truncated && /read on with\s+`?from`?/i.test(note)) return null;
+  return note;
 }
 
 async function readDocument(
@@ -861,18 +971,24 @@ async function readDocument(
     return { error: lastError?.message || "Pandex document request failed." };
   }
 
-  const chunks: string[] = [elementsToText(first.elements || [])];
+  const stay = limits.stayOnElement;
+  let leftSection = false;
+  const firstSlice = takeElementsForSection(first.elements || [], stay);
+  leftSection = firstSlice.leftSection;
+  const chunks: string[] = [elementsToText(firstSlice.elements)];
   const seen = new Set<string>();
-  let next = first.next || null;
-  for (let page = 1; page < limits.maxPages && next; page++) {
+  let next = leftSection ? null : first.next || null;
+  for (let page = 1; page < limits.maxPages && next && !leftSection; page++) {
     if (chunks.join("\n\n").length >= limits.maxChars) break;
     if (seen.has(next)) break;
     seen.add(next);
     try {
       const doc = await fetchPage(undefined, next);
-      const chunk = elementsToText(doc.elements || []);
+      const slice = takeElementsForSection(doc.elements || [], stay);
+      const chunk = elementsToText(slice.elements);
       if (chunk) chunks.push(chunk);
-      next = doc.next || null;
+      leftSection = slice.leftSection;
+      next = leftSection ? null : doc.next || null;
     } catch (error) {
       const httpError =
         error instanceof PandexHttpError ? error : formatPandexError(error);
@@ -962,11 +1078,12 @@ function defaultAmendmentSources(): AmendmentSources {
   };
 }
 
-function sectionReadLimits(from?: string): ReadLimits {
+function sectionReadLimits(from?: string, stayOnElement?: string): ReadLimits {
   return {
     maxChars: SECTION_TEXT_MAX_CHARS,
     maxPages: SECTION_MAX_PAGES,
     from,
+    stayOnElement,
   };
 }
 
@@ -1041,7 +1158,10 @@ export async function getUsCodeSection(args: {
   const read = await readDocument(
     locator.id,
     [locator.section, locator.element],
-    sectionReadLimits(typeof from === "string" ? from : undefined),
+    sectionReadLimits(
+      typeof from === "string" ? from : undefined,
+      locator.element,
+    ),
   );
   if ("error" in read) {
     return `Could not resolve ${locator.title} U.S.C. § ${locator.section} (document ${locator.id}). ${read.error}`;
@@ -1063,7 +1183,7 @@ export async function getUsCodeSection(args: {
     read.truncated,
     read.maxChars,
     read.next,
-    read.doc.note,
+    visibleDocumentNote(read.doc.note, read.truncated),
   );
   const amendments = await resolvePublishedAmendments(
     read.text,
@@ -1139,7 +1259,7 @@ export async function getCfrText(args: {
     locator.id,
     candidates,
     locator.section
-      ? sectionReadLimits(continuation)
+      ? sectionReadLimits(continuation, locator.element)
       : partReadLimits(continuation),
   );
   if ("error" in read) {
@@ -1167,7 +1287,7 @@ export async function getCfrText(args: {
     read.truncated,
     read.maxChars,
     read.next,
-    read.doc.note,
+    visibleDocumentNote(read.doc.note, read.truncated),
   );
   const amendments = await resolvePublishedAmendments(
     read.text,
@@ -1270,13 +1390,25 @@ export async function getUsCodeCitations(args: {
       if (!first) first = page;
       const pageHeld = Array.isArray(page.held) ? page.held : [];
       const pageNotHeld = Array.isArray(page.not_held) ? page.not_held : [];
-      if (pageHeld.length === 0 && pageNotHeld.length === 0) break;
-      held.push(...pageHeld);
-      notHeld.push(...pageNotHeld);
-      const next = page.next_offset;
-      if (typeof next !== "number") break;
-      if (offset !== undefined && next <= offset) break;
-      if (offset === undefined && next <= 0) break;
+      if (pageHeld.length === 0 && pageNotHeld.length === 0) {
+        if (offset !== undefined) {
+          pageError = "Pandex returned no further citations";
+        }
+        break;
+      }
+      const freshHeld = pageHeld.filter(
+        (row) =>
+          !held.some((seen) => citationRowKey(seen) === citationRowKey(row)),
+      );
+      const freshNotHeld = pageNotHeld.filter(
+        (row) =>
+          !notHeld.some((seen) => citationRowKey(seen) === citationRowKey(row)),
+      );
+      if (freshHeld.length === 0 && freshNotHeld.length === 0) break;
+      held.push(...freshHeld);
+      notHeld.push(...freshNotHeld);
+      const next = citationNextOffset(page.note, page.next_offset, offset);
+      if (next === undefined) break;
       offset = next;
     }
     return {
@@ -1348,6 +1480,6 @@ export async function getUsCodeCitations(args: {
       `## Cited as written (not held)\n\n${formatCitationRows(shownNotHeld, shownHeld.length + 1)}`,
     );
   }
-  if (response.note) parts.push(response.note);
+  if (response.note && !collected.pageError) parts.push(response.note);
   return parts.join("\n\n");
 }
