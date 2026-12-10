@@ -2,6 +2,10 @@ import assert from "node:assert/strict";
 import {
   citationCoverageNote,
   citationNextOffset,
+  composePartAsOf,
+  detectPartRedesignation,
+  extractPartRuleText,
+  extractSectionRuleText,
   cfrLocator,
   elementStaysOn,
   takeElementsForSection,
@@ -16,6 +20,7 @@ import {
   parseFrPublicationDate,
   parseUsCodeCitation,
   rankSearchHits,
+  resolveCfrAsOf,
   resolvePublishedAmendments,
   searchCfr,
   searchUsCode,
@@ -494,5 +499,106 @@ assert.equal(
   true,
 );
 assert.equal(isBlockedRegisterText("payment stablecoin reserves"), false);
+
+const occDoc = `${"Background ".repeat(400)}
+PART 15--PAYMENT STABLECOINS
+Sec.
+15.11 Reserve assets.
+
+PART 15--PAYMENT STABLECOINS
+Sec. 15.1 Purpose and scope.
+(a) Purpose. This part implements the Act.
+Sec. 15.11 Reserve assets.
+(a) Reserve requirements. A permitted payment stablecoin issuer must maintain identifiable reserves.
+Sec. 15.12 Redemption.
+(a) Redemption timeline. Redeem on demand. See Sec. 15.11 or other assets.
+PART 19--RULES OF PRACTICE
+`;
+const partRule = extractPartRuleText(occDoc, "15");
+assert.ok(partRule);
+assert.match(partRule.text, /Sec\. 15\.11 Reserve assets/);
+assert.equal(partRule.text.includes("Background Background"), false);
+const reserve = extractSectionRuleText(partRule.text, "15.11");
+assert.ok(reserve);
+assert.match(reserve, /identifiable reserves/);
+assert.equal(reserve.includes("Redemption timeline"), false);
+
+const redesignation =
+  "PART 15--[REDESIGNATED AS PART 49]\nThe OCC redesignates part 15 as part 49.\n";
+assert.equal(detectPartRedesignation(redesignation, "15")?.toPart, "49");
+assert.equal(extractPartRuleText(redesignation, "15"), null);
+
+const beforeOcc = composePartAsOf({
+  part: "15",
+  asOf: "2027-01-10",
+  currentText: "PART 15 FINANCIAL DATA TRANSPARENCY",
+  amendments: [
+    {
+      citation: "91 FR 77501",
+      effectiveDate: "2027-01-04",
+      loaded: true,
+      text: redesignation,
+    },
+    {
+      citation: "91 FR 67000",
+      effectiveDate: "2027-01-18",
+      loaded: true,
+      text: occDoc,
+    },
+  ],
+});
+assert.equal(beforeOcc.mode, "redesignated");
+assert.equal(beforeOcc.text, "");
+assert.match(beforeOcc.later.join(" "), /91 FR 67000/);
+
+const onOcc = composePartAsOf({
+  part: "15",
+  section: "15.11",
+  asOf: "2027-01-18",
+  currentText: "old",
+  amendments: [
+    {
+      citation: "91 FR 77501",
+      effectiveDate: "2027-01-04",
+      loaded: true,
+      text: redesignation,
+    },
+    {
+      citation: "91 FR 67000",
+      effectiveDate: "2027-01-18",
+      loaded: true,
+      text: occDoc,
+    },
+  ],
+});
+assert.equal(onOcc.mode, "replaced");
+assert.match(onOcc.text, /identifiable reserves/);
+assert.equal(onOcc.text.includes("Redemption timeline"), false);
+
+const past = resolveCfrAsOf("2010-01-01", "2026-12-11");
+assert.equal("message" in past, true);
+const future = resolveCfrAsOf("2027-01-18", "2026-12-11");
+assert.equal("future" in future && future.future, "2027-01-18");
+assert.deepEqual(resolveCfrAsOf("2026-12-11", "2026-12-11"), {});
+
+const ruleBlock = formatPublishedAmendments([
+  {
+    link: {
+      volume: 91,
+      page: 67175,
+      citation: "91 FR 67175",
+      published: "Oct. 23, 2026",
+      publishedIso: "2026-10-23",
+      raw: "Link to an amendment published at 91 FR 67175, Oct. 23, 2026",
+    },
+    loaded: true,
+    codifiedRule: true,
+    effectiveDate: "2027-01-18",
+    text: partRule.text,
+  },
+]);
+assert.match(ruleBlock, /Preamble omitted/);
+assert.match(ruleBlock, /Reserve assets/);
+assert.equal(ruleBlock.includes("Background Background"), false);
 
 console.log("pandex unit tests passed");

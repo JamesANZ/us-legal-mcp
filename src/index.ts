@@ -1796,7 +1796,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       {
         name: "get_cfr_text",
         description:
-          "Read the current eCFR text of a CFR part, or one section of that part, via Pandex. Requires PANDEX_API_KEY. Historical eCFR text is not available. A section follows pagination until it ends, about 40000 characters, or 6 pages. A whole part stays shorter (about 12000 characters or 4 pages). When text is cut off, pass the printed cursor as `from` to continue. If the eCFR text links a published Federal Register amendment, that amendment's text is appended after the in-force text and labeled as not in force until its effective date.",
+          "Read the current eCFR text of a CFR part, or one section of that part, via Pandex. Requires PANDEX_API_KEY. A past `at` date is refused because historical eCFR text is not held. A future `at` date (YYYY-MM-DD) shows the part as published amendments will leave it on that date. A section follows pagination until it ends, about 40000 characters, or 6 pages. A whole part stays shorter (about 12000 characters or 4 pages). When text is cut off, pass the printed cursor as `from` to continue. If the eCFR text links a published Federal Register amendment, the rule text for that part (preamble omitted) is appended and labeled as not in force until its effective date.",
         inputSchema: {
           type: "object",
           properties: {
@@ -1817,7 +1817,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
             at: {
               type: "string",
               description:
-                "Not supported. If set, the tool explains that only the current eCFR text is available.",
+                "Optional YYYY-MM-DD date. A past date is refused. A future date shows this part after published amendments effective on or before that date (for example 2027-01-18). Omit for the current eCFR.",
             },
             from: {
               type: "string",

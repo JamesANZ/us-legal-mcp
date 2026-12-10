@@ -20,6 +20,8 @@ export const LEGAL_TEXT_MAX_CHARS = 12000;
 export const SECTION_TEXT_MAX_CHARS = 40000;
 /** Each appended Federal Register amendment is capped here. */
 export const AMENDMENT_TEXT_MAX_CHARS = 8000;
+/** Regulatory text extracted from an amendment, after the preamble. */
+export const PART_RULE_MAX_CHARS = 40000;
 const REQUEST_TIMEOUT_MS = 20_000;
 const SEARCH_EXCERPT_CHARS = 400;
 const MAX_DOCUMENT_PAGES = 4;
@@ -524,6 +526,259 @@ export function parseAmendmentLinks(text: string): AmendmentLink[] {
   return links;
 }
 
+export function calendarToday(now = new Date()): string {
+  const year = now.getFullYear();
+  const month = String(now.getMonth() + 1).padStart(2, "0");
+  const day = String(now.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+/** A future `at` date composes published amendments. A past date cannot be read. */
+export function resolveCfrAsOf(
+  at: unknown,
+  today = calendarToday(),
+): { future?: string } | { message: string } {
+  if (!hasPointInTime(at)) return {};
+  const raw = String(at).trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+    return {
+      message:
+        "at must be a calendar date in the form YYYY-MM-DD, for example 2027-01-18.",
+    };
+  }
+  const [year, month, day] = raw.split("-").map(Number);
+  const parsed = new Date(year, month - 1, day);
+  if (
+    parsed.getFullYear() !== year ||
+    parsed.getMonth() !== month - 1 ||
+    parsed.getDate() !== day
+  ) {
+    return {
+      message: "at must be a real calendar date in the form YYYY-MM-DD.",
+    };
+  }
+  if (raw < today) return { message: cfrPointInTimeMessage() };
+  if (raw === today) return {};
+  return { future: raw };
+}
+
+export function normalizeCfrSectionId(section: string): string {
+  return section
+    .trim()
+    .replace(/^§+\s*/, "")
+    .replace(/^section\s+/i, "")
+    .replace(/^sec\.\s*/i, "")
+    .replace(/\s+/g, "");
+}
+
+function partHeadingPattern(part: string): RegExp {
+  const escaped = part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(
+    String.raw`(^|\n)[ \t]*PART\s+${escaped}\s*(?:--|—|–|-)\s*([^\n]+)`,
+    "gi",
+  );
+}
+
+/** Last full restatement of a CFR part, skipping redesignation headings. */
+export function extractPartRuleText(
+  documentText: string,
+  part: string,
+): { heading: string; text: string } | null {
+  const pattern = partHeadingPattern(part);
+  let start = -1;
+  let heading = "";
+  for (const match of documentText.matchAll(pattern)) {
+    const title = (match[2] || "").trim();
+    if (/^\[(?:REDESIGNATED|RESERVED|REMOVED)\b/i.test(title)) continue;
+    const newline = match[1] ? match[1].length : 0;
+    start = (match.index ?? 0) + newline;
+    heading = match[0]
+      .replace(/^\n/, "")
+      .trim()
+      .replace(/[ \t]+/g, " ");
+  }
+  if (start < 0) return null;
+  const rest = documentText.slice(start);
+  const next = rest.slice(1).search(/\n[ \t]*PART\s+\d+/i);
+  const text = (next === -1 ? rest : rest.slice(0, next + 1)).trim();
+  if (!text) return null;
+  return { heading, text };
+}
+
+export function detectPartRedesignation(
+  documentText: string,
+  part: string,
+): { toPart: string } | null {
+  const escaped = part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const bracket = documentText.match(
+    new RegExp(
+      String.raw`PART\s+${escaped}\s*(?:--|—|–|-)\s*\[REDESIGNATED AS PART\s+(\d+)\]`,
+      "i",
+    ),
+  );
+  if (bracket) return { toPart: bracket[1] };
+  const sentence = documentText.match(
+    new RegExp(
+      String.raw`redesignates part\s+${escaped}\s+as part\s+(\d+)`,
+      "i",
+    ),
+  );
+  if (sentence) return { toPart: sentence[1] };
+  return null;
+}
+
+/** Last `Sec. 15.11` block in a part restatement. */
+export function extractSectionRuleText(
+  partText: string,
+  section: string,
+): string | null {
+  const id = normalizeCfrSectionId(section);
+  if (!/^\d+\.\d+[A-Za-z0-9-]*$/.test(id)) return null;
+  const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  // A heading is "Sec. 15.11 Reserve assets." A cross-reference such as
+  // "Sec. 15.11(b)" or "Sec. 15.11 or other assets" is not a heading.
+  const pattern = new RegExp(
+    String.raw`(^|\n)[ \t]*Sec\.\s+${escaped}\b(?!\s*\()[ \t]+[A-Z][^\n]*`,
+    "g",
+  );
+  let start = -1;
+  let markerLength = 0;
+  for (const match of partText.matchAll(pattern)) {
+    const newline = match[1] ? match[1].length : 0;
+    start = (match.index ?? 0) + newline;
+    markerLength = match[0].length - newline;
+  }
+  if (start < 0) return null;
+  const rest = partText.slice(start);
+  const next = rest
+    .slice(markerLength)
+    .search(
+      /\n[ \t]*(?:Sec\.\s+\d+\.\d+[A-Za-z0-9-]*\b(?!\s*\()[ \t]+[A-Z]|PART\s+\d+|Subpart\s+)/,
+    );
+  const text = (next === -1 ? rest : rest.slice(0, markerLength + next)).trim();
+  return text || null;
+}
+
+export function listSectionLabels(partText: string): string[] {
+  const labels: string[] = [];
+  const seen = new Set<string>();
+  for (const match of partText.matchAll(
+    /^[ \t]*Sec\.\s+(\d+\.\d+[A-Za-z0-9-]*)\b(?!\s*\()[ \t]+([A-Z][^\n]+)/gm,
+  )) {
+    if (seen.has(match[1])) continue;
+    seen.add(match[1]);
+    labels.push(`${match[1]} ${match[2].trim()}`);
+  }
+  return labels;
+}
+
+export function nextSectionAfter(
+  text: string,
+  shownChars: number,
+): string | null {
+  const match = text
+    .slice(shownChars)
+    .match(/Sec\.\s+(\d+\.\d+[A-Za-z0-9-]*)\b(?!\s*\()[ \t]+[A-Z]/);
+  return match ? match[1] : null;
+}
+
+export interface AsOfSourceAmendment {
+  citation: string;
+  effectiveDate?: string | null;
+  text?: string;
+  loaded: boolean;
+}
+
+export function composePartAsOf(args: {
+  part: string;
+  section?: string;
+  asOf: string;
+  currentText: string;
+  amendments: AsOfSourceAmendment[];
+}): {
+  mode: "current" | "redesignated" | "replaced";
+  text: string;
+  applied: string[];
+  later: string[];
+  sectionMissing: boolean;
+} {
+  const applied: string[] = [];
+  const later: string[] = [];
+  let text = args.currentText;
+  let mode: "current" | "redesignated" | "replaced" = "current";
+  const ordered = [...args.amendments].sort((a, b) =>
+    (a.effectiveDate || "9999-99-99").localeCompare(
+      b.effectiveDate || "9999-99-99",
+    ),
+  );
+  for (const item of ordered) {
+    if (!item.loaded || !item.text) {
+      later.push(`${item.citation}: text was not loaded`);
+      continue;
+    }
+    if (!item.effectiveDate || item.effectiveDate > args.asOf) {
+      later.push(
+        item.effectiveDate
+          ? `${item.citation} effective ${item.effectiveDate}`
+          : `${item.citation}: no effective date`,
+      );
+      continue;
+    }
+    const moved = detectPartRedesignation(item.text, args.part);
+    const rule = extractPartRuleText(item.text, args.part);
+    if (moved) {
+      mode = "redesignated";
+      text = "";
+      applied.push(
+        `${item.effectiveDate}: ${item.citation} redesignates part ${args.part} as part ${moved.toPart}`,
+      );
+    }
+    if (rule) {
+      mode = "replaced";
+      text = rule.text;
+      applied.push(
+        `${item.effectiveDate}: ${item.citation} sets the text of part ${args.part}`,
+      );
+    }
+    if (!moved && !rule) {
+      applied.push(
+        `${item.effectiveDate}: ${item.citation} is effective and does not restate part ${args.part}`,
+      );
+    }
+  }
+  let sectionMissing = false;
+  if (args.section && mode === "replaced") {
+    const sectionText = extractSectionRuleText(text, args.section);
+    if (sectionText) text = sectionText;
+    else sectionMissing = true;
+  }
+  return { mode, text, applied, later, sectionMissing };
+}
+
+function focusLoadedAmendment(
+  item: LoadedAmendment,
+  part: string | undefined,
+  section: string | undefined,
+): void {
+  if (!part || !item.text || item.abstractOnly) return;
+  const rule = extractPartRuleText(item.text, part);
+  if (!rule) return;
+  item.codifiedRule = true;
+  if (!section) {
+    item.text = rule.text;
+    return;
+  }
+  const sectionText = extractSectionRuleText(rule.text, section);
+  if (sectionText) {
+    item.text = sectionText;
+    item.sectionLabel = normalizeCfrSectionId(section);
+    return;
+  }
+  item.text = rule.text;
+  item.sectionMissing = true;
+  item.sectionLabel = normalizeCfrSectionId(section);
+}
+
 export interface LoadedAmendment {
   link: AmendmentLink;
   loaded: boolean;
@@ -537,6 +792,12 @@ export interface LoadedAmendment {
   text?: string;
   /** True when only the Federal Register abstract was available. */
   abstractOnly?: boolean;
+  /** True when `text` is the CFR rule text rather than the preamble. */
+  codifiedRule?: boolean;
+  /** Section id when `text` was narrowed to one section, for example `15.11`. */
+  sectionLabel?: string;
+  /** The requested section is not in this document's rule text. */
+  sectionMissing?: boolean;
   /** True when the source stopped before the end of the document. */
   truncated?: boolean;
 }
@@ -569,15 +830,56 @@ export function formatPublishedAmendments(items: LoadedAmendment[]): string {
     if (item.documentType)
       lines.push(`**Document type:** ${item.documentType}`);
     if (item.officialUrl) lines.push(`**Official URL:** ${item.officialUrl}`);
-    if (item.text && item.text.trim()) {
+    if (item.sectionMissing && item.sectionLabel) {
+      lines.push("");
+      lines.push(
+        `This amendment does not contain § ${item.sectionLabel}. Sections it does set:`,
+      );
+      const labels = listSectionLabels(item.text || "");
+      lines.push(
+        labels.length
+          ? labels.map((label) => `- ${label}`).join("\n")
+          : item.text || "",
+      );
+    } else if (item.text && item.text.trim()) {
       const raw = item.text.trim().replace(/\n\n\.\.\.\[truncated\]$/, "");
-      const limited = truncateLegalText(raw, AMENDMENT_TEXT_MAX_CHARS);
+      const maxChars = item.codifiedRule
+        ? PART_RULE_MAX_CHARS
+        : AMENDMENT_TEXT_MAX_CHARS;
+      const limited = truncateLegalText(raw, maxChars);
       const truncated = limited.truncated || Boolean(item.truncated);
+      const nextSection = truncated ? nextSectionAfter(raw, maxChars) : null;
       lines.push("");
       if (item.abstractOnly) {
         lines.push("#### Abstract");
         lines.push(
           "The full rule text could not be downloaded. This is the Federal Register abstract.",
+        );
+        lines.push(limited.text);
+      } else if (item.codifiedRule && truncated) {
+        const where = item.sectionLabel
+          ? `§ ${item.sectionLabel}`
+          : "this CFR part";
+        lines.push(
+          `#### Rule text for ${where} (truncated to ${maxChars} characters)`,
+        );
+        lines.push(
+          "Preamble omitted. This is the regulatory text printed for the part.",
+        );
+        lines.push(limited.text);
+        const hint = nextSection
+          ? ` Pass section "${nextSection}" to read from there.`
+          : "";
+        lines.push(
+          `\n_Rule text was truncated to ${maxChars} characters.${hint}_`,
+        );
+      } else if (item.codifiedRule) {
+        const where = item.sectionLabel
+          ? `§ ${item.sectionLabel}`
+          : "this CFR part";
+        lines.push(`#### Rule text for ${where}`);
+        lines.push(
+          "Preamble omitted. This is the regulatory text printed for the part.",
         );
         lines.push(limited.text);
       } else if (truncated) {
@@ -774,18 +1076,103 @@ async function loadOneAmendment(
   };
 }
 
+export async function loadPublishedAmendments(
+  text: string,
+  sources: AmendmentSources,
+  cfr?: { title: number; part?: string; section?: string },
+): Promise<LoadedAmendment[]> {
+  const links = parseAmendmentLinks(text);
+  const loaded: LoadedAmendment[] = [];
+  for (const link of links) {
+    const item = await loadOneAmendment(link, sources, cfr);
+    focusLoadedAmendment(item, cfr?.part, cfr?.section);
+    loaded.push(item);
+  }
+  return loaded;
+}
+
 export async function resolvePublishedAmendments(
   text: string,
   sources: AmendmentSources,
-  cfr?: { title: number; part?: string },
+  cfr?: { title: number; part?: string; section?: string },
 ): Promise<string> {
-  const links = parseAmendmentLinks(text);
-  if (links.length === 0) return "";
-  const loaded: LoadedAmendment[] = [];
-  for (const link of links) {
-    loaded.push(await loadOneAmendment(link, sources, cfr));
-  }
+  const loaded = await loadPublishedAmendments(text, sources, cfr);
+  if (loaded.length === 0) return "";
   return formatPublishedAmendments(loaded);
+}
+
+function renderAsOfPart(args: {
+  title: number;
+  part: string;
+  section?: string;
+  asOf: string;
+  today: string;
+  composed: ReturnType<typeof composePartAsOf>;
+}): string {
+  const target = args.section
+    ? `${args.title} CFR § ${args.section}`
+    : `${args.title} CFR Part ${args.part}`;
+  const lines: string[] = [`# ${target} as of ${args.asOf}`];
+  lines.push(`**As of:** ${args.asOf}`);
+  lines.push(`**Compared with:** the eCFR text in force on ${args.today}.`);
+  if (args.composed.mode === "replaced") {
+    lines.push(
+      "**Version:** regulatory text from the published amendment effective on or before this date. This is not the eCFR text in force today.",
+    );
+  } else if (args.composed.mode === "redesignated") {
+    lines.push(
+      "**Version:** a published amendment effective on or before this date redesignates this part. No replacement text is effective yet.",
+    );
+  } else {
+    lines.push(
+      "**Version:** no published amendment effective on or before this date replaces this part. The text below is the current eCFR.",
+    );
+  }
+  if (args.composed.applied.length) {
+    lines.push("**Amendments applied:**");
+    for (const line of args.composed.applied) lines.push(`- ${line}`);
+  }
+  if (args.composed.later.length) {
+    lines.push("**Not applied (effective later, or not loaded):**");
+    for (const line of args.composed.later) lines.push(`- ${line}`);
+  }
+  if (args.composed.sectionMissing && args.section) {
+    lines.push(
+      `Section ${args.section} is not in the regulatory text effective on this date.`,
+    );
+    const labels = listSectionLabels(args.composed.text);
+    if (labels.length) {
+      lines.push(labels.map((label) => `- ${label}`).join("\n"));
+    }
+    return lines.join("\n");
+  }
+  if (args.composed.mode === "redesignated") {
+    lines.push(
+      "\nThe current text of this part is not shown, because the redesignation removes it before this date.",
+    );
+    return lines.join("\n");
+  }
+  const maxChars =
+    args.composed.mode === "replaced"
+      ? PART_RULE_MAX_CHARS
+      : LEGAL_TEXT_MAX_CHARS;
+  const limited = truncateLegalText(args.composed.text, maxChars);
+  const nextSection = limited.truncated
+    ? nextSectionAfter(args.composed.text, maxChars)
+    : null;
+  lines.push(
+    limited.truncated
+      ? `\n## Text (truncated to ${maxChars} characters)\n`
+      : "\n## Text\n",
+  );
+  lines.push(limited.text);
+  if (limited.truncated) {
+    const hint = nextSection
+      ? ` Pass section "${nextSection}" to read from there.`
+      : "";
+    lines.push(`\n_Text was truncated to ${maxChars} characters.${hint}_`);
+  }
+  return lines.join("\n");
 }
 
 function formatUsCodeLabel(
@@ -1234,7 +1621,8 @@ export async function getCfrText(args: {
 }): Promise<string> {
   const missing = requireKey();
   if (missing) return missing;
-  if (hasPointInTime(args?.at)) return cfrPointInTimeMessage();
+  const asOf = resolveCfrAsOf(args?.at);
+  if ("message" in asOf) return asOf.message;
   if (
     args?.title === undefined ||
     args?.part === undefined ||
@@ -1255,18 +1643,77 @@ export async function getCfrText(args: {
     (value): value is string => Boolean(value),
   );
   const continuation = typeof from === "string" ? from : undefined;
-  const read = await readDocument(
+  let sectionMissingToday = false;
+  let read = await readDocument(
     locator.id,
     candidates,
     locator.section
       ? sectionReadLimits(continuation, locator.element)
       : partReadLimits(continuation),
   );
+  if ("error" in read && locator.section) {
+    const partRead = await readDocument(locator.id, [], partReadLimits());
+    if (!("error" in partRead)) {
+      sectionMissingToday = true;
+      read = partRead;
+    }
+  }
   if ("error" in read) {
     const target = locator.section
       ? `${locator.title} CFR § ${locator.section}`
       : `${locator.title} CFR Part ${locator.part}`;
     return `Could not resolve ${target} (document ${locator.id}). ${read.error}`;
+  }
+  if (asOf.future) {
+    let linkText = read.text;
+    if (parseAmendmentLinks(linkText).length === 0) {
+      const partRead = await readDocument(locator.id, [], partReadLimits());
+      if (!("error" in partRead)) linkText = partRead.text;
+    }
+    const loaded = await loadPublishedAmendments(
+      linkText,
+      defaultAmendmentSources(),
+      { title: locator.title, part: locator.part },
+    );
+    const composed = composePartAsOf({
+      part: locator.part,
+      section: locator.section,
+      asOf: asOf.future,
+      currentText: sectionMissingToday ? "" : read.text,
+      amendments: loaded.map((item) => ({
+        citation: item.documentCitation || item.link.citation,
+        effectiveDate: item.effectiveDate,
+        text: item.text,
+        loaded: item.loaded,
+      })),
+    });
+    if (sectionMissingToday && composed.mode !== "replaced") {
+      composed.sectionMissing = true;
+    }
+    return renderAsOfPart({
+      title: locator.title,
+      part: locator.part,
+      section: locator.section,
+      asOf: asOf.future,
+      today: calendarToday(),
+      composed,
+    });
+  }
+  if (sectionMissingToday) {
+    const amendments = await resolvePublishedAmendments(
+      read.text,
+      defaultAmendmentSources(),
+      {
+        title: locator.title,
+        part: locator.part,
+        section: locator.section,
+      },
+    );
+    const target = `${locator.title} CFR § ${locator.section}`;
+    if (!amendments) {
+      return `${target} is not in the current eCFR, and no published amendment linked from this part contains it.`;
+    }
+    return `# ${target}\n\nThis section is not in the current eCFR. The text below is from a published amendment and is not in force until its effective date.\n\n${amendments}`;
   }
 
   const heading = locator.section
@@ -1289,10 +1736,19 @@ export async function getCfrText(args: {
     read.next,
     visibleDocumentNote(read.doc.note, read.truncated),
   );
+  let amendmentSource = read.text;
+  if (locator.section && parseAmendmentLinks(amendmentSource).length === 0) {
+    const partRead = await readDocument(locator.id, [], partReadLimits());
+    if (!("error" in partRead)) amendmentSource = partRead.text;
+  }
   const amendments = await resolvePublishedAmendments(
-    read.text,
+    amendmentSource,
     defaultAmendmentSources(),
-    { title: locator.title, part: locator.part },
+    {
+      title: locator.title,
+      part: locator.part,
+      section: locator.section,
+    },
   );
   return amendments ? `${body}\n\n${amendments}` : body;
 }

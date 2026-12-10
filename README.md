@@ -47,7 +47,7 @@ cd legal-mcp && npm install && npm run build
 
 Codified-law lookups use [Pandex](https://docs.pandex.io/sources/us-legislation/), which reads the Office of the Law Revision Counsel and the eCFR. These five tools require `PANDEX_API_KEY`. A free key from [pandex.io/key](https://pandex.io/key) allows 50 requests per day. Only the current USC release point and the current eCFR are available; earlier versions are not held.
 
-`search_us_code` and `search_cfr` re-rank Pandex hits so words in the title or path outrank words that appear only in the excerpt, and amendment or editorial notes sink unless the query asks about them. `get_us_code_section` and a CFR section read follow Pandex pages up to about 40,000 characters; a whole CFR part stays shorter. A cut-off read prints a `from` cursor the next call can pass back. When the codified text itself links a published Federal Register amendment (`Link to an amendment published at N FR P`), that amendment's text is appended after the in-force text and labeled as not in force until its effective date.
+`search_us_code` and `search_cfr` re-rank Pandex hits so words in the title or path outrank words that appear only in the excerpt, and amendment or editorial notes sink unless the query asks about them. `get_us_code_section` and a CFR section read follow Pandex pages up to about 40,000 characters; a whole CFR part stays shorter. A cut-off read prints a `from` cursor the next call can pass back. When the codified text itself links a published Federal Register amendment (`Link to an amendment published at N FR P`), the rule text for that part is appended after the in-force text, with the preamble left out, and labeled as not in force until its effective date. Pass `at` as a future date such as `2027-01-18` to read the part as those amendments will leave it. A past `at` date is refused.
 
 - **`search_us_code`** – Search the current United States Code
 - **`get_us_code_section`** – Read a USC section by title and section (for example 42 U.S.C. § 1983)
@@ -258,7 +258,7 @@ Required for `search_us_code`, `get_us_code_section`, `search_cfr`, `get_cfr_tex
 2. Set `PANDEX_API_KEY` in the MCP server env
 3. Coverage and id scheme: [US Code, eCFR and Federal Register](https://docs.pandex.io/sources/us-legislation/)
 
-The USC tools read the current Office of the Law Revision Counsel release point. The CFR tools read the current eCFR. Pandex does not hold earlier release points or historical eCFR text.
+The USC tools read the current Office of the Law Revision Counsel release point. The CFR tools read the current eCFR. Pandex does not hold earlier release points or historical eCFR text. A future `at` date on `get_cfr_text` applies published Federal Register amendments whose effective date is on or before that day, starting at the printed CFR rule text rather than the preamble.
 
 ## Use Cases
 
